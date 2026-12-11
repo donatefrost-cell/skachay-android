@@ -83,9 +83,7 @@ internal fun UpdateBanner() {
                 message(context, state.message)
             }
 
-            else -> {
-                Unit
-            }
+            else -> {}
         }
     }
     release?.let { update ->
