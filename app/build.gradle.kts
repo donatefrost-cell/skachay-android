@@ -27,7 +27,7 @@ configurations.configureEach {
         "org.apache.commons:commons-lang3:3.21.0",
         "org.apache.httpcomponents:httpclient:4.5.14",
         "org.bouncycastle:bcpkix-jdk18on:1.86",
-        "org.bouncycastle:bcprov-jdk18on:1.86",
+        "org.bouncycastle:bcprov-jdk18on:1.87",
         "org.bouncycastle:bcutil-jdk18on:1.86",
     )
 }
