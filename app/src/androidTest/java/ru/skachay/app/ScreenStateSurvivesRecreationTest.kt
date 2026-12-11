@@ -5,6 +5,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -65,6 +66,7 @@ class ScreenStateSurvivesRecreationTest {
 
         composeRule.activityRule.scenario.recreate()
 
-        composeRule.onNodeWithText(link).assertIsDisplayed()
+        // An update banner from GitHub may push the field below the fold on a small screen.
+        composeRule.onNodeWithText(link).performScrollTo().assertIsDisplayed()
     }
 }

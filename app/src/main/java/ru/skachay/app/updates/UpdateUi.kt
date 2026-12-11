@@ -14,6 +14,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -22,6 +23,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -95,10 +97,24 @@ internal fun UpdateBanner() {
                     listOfNotNull("Версия ${update.tag.removePrefix("v")}", update.sizeBytes?.let(::formatBytes)).joinToString(" · "),
                 )
                 if (update.notes.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Что нового", style = MaterialTheme.typography.titleSmall)
-                        update.notes.forEach { note ->
-                            Text("• $note", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    // Folded by default so the link field stays on screen, also on small phones and with large text.
+                    var showNotes by rememberSaveable(update.tag) { mutableStateOf(false) }
+                    TextButton(
+                        onClick = { showNotes = !showNotes },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(vertical = 8.dp),
+                    ) {
+                        Text(if (showNotes) "Скрыть список изменений" else "Что нового")
+                    }
+                    if (showNotes) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            update.notes.forEach { note ->
+                                Text(
+                                    "• $note",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }
