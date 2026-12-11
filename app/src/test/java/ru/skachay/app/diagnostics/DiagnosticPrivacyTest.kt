@@ -42,6 +42,39 @@ class DiagnosticPrivacyTest {
     }
 
     @Test
+    fun localEngineFailuresDoNotBlameTheServiceOrTheLink() {
+        val engineFailure =
+            IOException(
+                "CANNOT LINK EXECUTABLE \"/system/bin/ndk_translation_program_runner_binfmt_misc_arm64\": " +
+                    "\"/data/data/ru.skachay.app/no_backup/youtubedl-android/packages/ffmpeg/usr/lib/libandroid.so\" " +
+                    "is for EM_AARCH64 (183) instead of EM_X86_64 (62)",
+            )
+        DownloadProvider.entries.forEach { provider ->
+            val message = diagnosticError(provider, engineFailure)
+            assertTrue(message, message.contains("движок", ignoreCase = true))
+            assertFalse(message, message.contains("ссылк", ignoreCase = true))
+        }
+        assertTrue(
+            diagnosticError(DownloadProvider.YOUTUBE, IOException("error while loading shared libraries: libpython3.11.so"))
+                .contains("движок", ignoreCase = true),
+        )
+    }
+
+    @Test
+    fun storageFailuresExplainThatThePhoneIsFull() {
+        listOf(
+            IOException("Not enough free storage for download"),
+            IOException("Not enough free storage to save to the gallery"),
+            IOException("write failed: ENOSPC (No space left on device)"),
+        ).forEach { error ->
+            DownloadProvider.entries.forEach { provider ->
+                val message = diagnosticError(provider, error)
+                assertTrue(message, message.contains("места", ignoreCase = true))
+            }
+        }
+    }
+
+    @Test
     fun copiedLogRedactsSecretsAndHasAHardSizeLimit() {
         val entry =
             DiagnosticEntry(

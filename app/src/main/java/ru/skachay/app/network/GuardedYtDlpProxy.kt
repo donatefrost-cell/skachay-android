@@ -13,6 +13,9 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
@@ -40,7 +43,12 @@ internal class GuardedYtDlpProxy(
         )
     private val acceptThread = NamedDaemonThreadFactory("skachay-yt-proxy-accept").newThread(::acceptConnections)
 
-    val url: String = "http://127.0.0.1:${server.localPort}"
+    // One-time password for this proxy: other apps on the phone can reach 127.0.0.1 too, but cannot guess it.
+    private val password = ByteArray(24).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }
+    private val expectedAuthorization =
+        "Basic " + Base64.getEncoder().encodeToString("$USER:$password".toByteArray(Charsets.US_ASCII))
+
+    val url: String = "http://$USER:$password@127.0.0.1:${server.localPort}"
 
     init {
         require(YtDlpHostPolicy.allowedSuffixes(sourceUrl).isNotEmpty()) { "Unsupported source for guarded media extraction" }
@@ -89,12 +97,18 @@ internal class GuardedYtDlpProxy(
         val requestLine = readLine(input) ?: return reject(client, 400)
         val match = CONNECT_LINE.matchEntire(requestLine) ?: return reject(client, 405)
         var totalHeaderBytes = requestLine.length
+        var authorization: String? = null
         while (true) {
             val header = readLine(input) ?: return reject(client, 400)
             totalHeaderBytes += header.length
             if (totalHeaderBytes > MAX_HEADER_BYTES) return reject(client, 431)
             if (header.isEmpty()) break
+            val separator = header.indexOf(':')
+            if (separator > 0 && header.substring(0, separator).trim().equals("Proxy-Authorization", ignoreCase = true)) {
+                authorization = header.substring(separator + 1).trim()
+            }
         }
+        if (!authorized(authorization)) return reject(client, 407)
 
         val target = "https://${match.groupValues[1]}".toHttpUrlOrNull() ?: return reject(client, 403)
         if (!YtDlpHostPolicy.isAllowedConnectHost(sourceUrl, target.host, target.port)) return reject(client, 403)
@@ -169,12 +183,21 @@ internal class GuardedYtDlpProxy(
         }
     }
 
+    private fun authorized(value: String?): Boolean =
+        value != null &&
+            MessageDigest.isEqual(value.toByteArray(Charsets.US_ASCII), expectedAuthorization.toByteArray(Charsets.US_ASCII))
+
     private fun reject(
         client: Socket,
         status: Int,
     ) {
         runCatching {
-            val phrase = if (status == 502) "Bad Gateway" else "Request Rejected"
+            val phrase =
+                when (status) {
+                    502 -> "Bad Gateway"
+                    407 -> "Proxy Authentication Required"
+                    else -> "Request Rejected"
+                }
             client.getOutputStream().write(
                 "HTTP/1.1 $status $phrase\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII),
             )
@@ -225,6 +248,7 @@ internal class GuardedYtDlpProxy(
         const val MAX_HEADER_LINE_BYTES = 8 * 1024
         const val CONNECT_TIMEOUT_MS = 20_000
         const val SOCKET_TIMEOUT_MS = 120_000
+        private const val USER = "skachay"
         val CONNECT_LINE = Regex("CONNECT\\s+(\\S+)\\s+HTTP/1\\.[01]", RegexOption.IGNORE_CASE)
     }
 }

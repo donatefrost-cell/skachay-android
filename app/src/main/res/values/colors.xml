@@ -1,3 +1,5 @@
 <resources>
     <color name="launcher_background">#534AB7</color>
+    <!-- Window colour behind the first frame; matches the Compose background so the app opens without a flash. -->
+    <color name="window_background">#FFFDFBFF</color>
 </resources>

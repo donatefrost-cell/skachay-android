@@ -1,4 +1,9 @@
 <resources>
+    <!-- Light by default; values-night switches the parent so a dark phone never sees a white window at launch. -->
+    <style name="Theme.Skachay" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
     <style name="Theme.Skachay.Share" parent="android:style/Theme.Translucent.NoTitleBar">
         <item name="android:windowAnimationStyle">@null</item>
     </style>

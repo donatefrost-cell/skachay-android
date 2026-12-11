@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
@@ -18,15 +19,18 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -35,16 +39,15 @@ import androidx.core.net.toUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.IOException
+import ru.skachay.app.diagnostics.formatBytes
 
 @Composable
 internal fun UpdateBanner() {
     val context = LocalContext.current
     val preferences = remember { context.getSharedPreferences("updates", Context.MODE_PRIVATE) }
     var release by remember { mutableStateOf(ReleaseStore.available(context)) }
-    var downloading by remember { mutableStateOf(false) }
-    var installerUri by remember { mutableStateOf<Uri?>(null) }
-    val scope = rememberCoroutineScope()
+    val download by UpdateDownloads.state.collectAsState()
+    var installerUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     DisposableEffect(preferences) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> release = ReleaseStore.available(context) }
         preferences.registerOnSharedPreferenceChangeListener(listener)
@@ -59,68 +62,120 @@ internal fun UpdateBanner() {
                 message(context, "Чтобы установить обновление, разрешите установку для «Скачай»")
             }
         }
+    LaunchedEffect(download) {
+        when (val state = download) {
+            is UpdateDownloadState.Ready -> {
+                UpdateDownloads.consume(state)
+                installerUri = state.uri
+                if (context.packageManager.canRequestPackageInstalls()) {
+                    openInstaller(context, state.uri)
+                } else {
+                    try {
+                        allowInstall.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri()))
+                    } catch (_: ActivityNotFoundException) {
+                        message(context, "Откройте настройки телефона и разрешите установку для «Скачай»")
+                    }
+                }
+            }
+
+            is UpdateDownloadState.Failed -> {
+                UpdateDownloads.consume(state)
+                message(context, state.message)
+            }
+
+            else -> {
+                Unit
+            }
+        }
+    }
     release?.let { update ->
+        val downloading = download as? UpdateDownloadState.Downloading
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Доступно обновление", style = MaterialTheme.typography.titleLarge)
-                Text("Версия ${update.tag.removePrefix("v")}")
-                Button(enabled = !downloading, onClick = {
-                    scope.launch {
-                        downloading = true
-                        try {
-                            val uri = withContext(Dispatchers.IO) { UpdateDownloader(context.applicationContext).download(update) }
-                            installerUri = uri
-                            if (context.packageManager.canRequestPackageInstalls()) {
-                                openInstaller(context, uri)
-                            } else {
-                                try {
-                                    allowInstall.launch(
-                                        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri()),
-                                    )
-                                } catch (_: ActivityNotFoundException) {
-                                    message(context, "Откройте настройки телефона и разрешите установку для «Скачай»")
-                                }
-                            }
-                        } catch (_: InvalidUpdateException) {
-                            message(context, "Обновление не подошло к установленной версии. Проверьте подпись приложения")
-                        } catch (_: IOException) {
-                            message(context, "Не удалось скачать обновление. Проверьте интернет и попробуйте снова")
-                        } finally {
-                            downloading = false
+                Text(
+                    listOfNotNull("Версия ${update.tag.removePrefix("v")}", update.sizeBytes?.let(::formatBytes)).joinToString(" · "),
+                )
+                if (update.notes.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Что нового", style = MaterialTheme.typography.titleSmall)
+                        update.notes.forEach { note ->
+                            Text("• $note", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
-                    Text(if (downloading) "Скачиваю обновление…" else "Обновить")
+                }
+                // Checked when the banner appears: an update of ~50–100 MB is worth a warning on paid traffic.
+                val metered =
+                    remember(update.tag) {
+                        context.getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered == true
+                    }
+                if (metered && downloading == null) {
+                    Text(
+                        "Сейчас мобильный интернет — лучше обновиться по Wi-Fi.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (downloading != null) {
+                    val percent = downloading.percent
+                    if (percent == null) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
+                    }
+                    Text(
+                        updateProgressText(downloading),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Button(
+                    enabled = downloading == null,
+                    onClick = { UpdateDownloads.start(context, update) },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                ) {
+                    Text(if (downloading != null) "Скачиваю обновление…" else "Обновить")
                 }
             }
         }
     }
 }
 
+private fun updateProgressText(state: UpdateDownloadState.Downloading): String {
+    val total = state.totalBytes ?: return "Подключаюсь…"
+    return "${state.percent ?: 0}% · ${formatBytes(state.receivedBytes)} из ${formatBytes(total)} · можно выйти с экрана"
+}
+
+/** State of the manual «Проверить обновления» row: whether a check is running, and how to start one. */
+internal class UpdateCheck(
+    val checking: Boolean,
+    val start: () -> Unit,
+)
+
 @Composable
-internal fun UpdateCheckButton() {
+internal fun rememberUpdateCheck(): UpdateCheck {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var checking by remember { mutableStateOf(false) }
-    FilledTonalButton(enabled = !checking, onClick = {
-        scope.launch {
-            checking = true
-            try {
-                val result = withContext(Dispatchers.IO) { ReleaseStore.check(context.applicationContext) }
-                message(
-                    context,
-                    when (result) {
-                        is ReleaseCheck.Found -> "Доступно обновление. Откройте главный экран"
-                        ReleaseCheck.UpToDate -> "У вас последняя версия"
-                        ReleaseCheck.Unavailable -> "Не удалось проверить обновления. Попробуйте позже"
-                    },
-                )
-            } finally {
-                checking = false
+    return UpdateCheck(checking) {
+        if (!checking) {
+            scope.launch {
+                checking = true
+                try {
+                    val result = withContext(Dispatchers.IO) { ReleaseStore.check(context.applicationContext) }
+                    message(
+                        context,
+                        when (result) {
+                            is ReleaseCheck.Found -> "Доступно обновление. Откройте главный экран"
+                            ReleaseCheck.UpToDate -> "У вас последняя версия"
+                            ReleaseCheck.Unavailable -> "Не удалось проверить обновления. Попробуйте позже"
+                        },
+                    )
+                } finally {
+                    checking = false
+                }
             }
         }
-    }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
-        Text(if (checking) "Проверяю…" else "Проверить обновления")
     }
 }
 

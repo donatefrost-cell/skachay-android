@@ -19,7 +19,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -85,6 +90,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -121,6 +127,7 @@ import ru.skachay.app.diagnostics.DiagnosticsScreen
 import ru.skachay.app.diagnostics.formatDuration
 import ru.skachay.app.diagnostics.formatSpeed
 import ru.skachay.app.download.DownloadFolderGrantRegistry
+import ru.skachay.app.download.EngineUpdateRejectedException
 import ru.skachay.app.download.EngineUpdateResult
 import ru.skachay.app.download.InstagramLink
 import ru.skachay.app.download.ResolvedMedia
@@ -141,8 +148,10 @@ import ru.skachay.app.settings.UserMode
 import ru.skachay.app.settings.VideoBitrateLimit
 import ru.skachay.app.settings.qualityFor
 import ru.skachay.app.updates.UpdateBanner
-import ru.skachay.app.updates.UpdateCheckButton
+import ru.skachay.app.updates.rememberUpdateCheck
 import kotlin.math.roundToInt
+
+private enum class AppScreen { WELCOME, HOME, SETTINGS, DIAGNOSTICS }
 
 class MainActivity : ComponentActivity() {
     private var refresh by mutableIntStateOf(0)
@@ -158,8 +167,9 @@ class MainActivity : ComponentActivity() {
                     val repository = remember { SettingsRepository.forContext(this) }
                     val settings by repository.settings.collectAsState(initial = null)
                     val scope = rememberCoroutineScope()
-                    var showSettings by remember { mutableStateOf(false) }
-                    var showDiagnostics by remember { mutableStateOf(false) }
+                    // Saveable: rotating the phone or returning after the system freed memory keeps the open screen.
+                    var showSettings by rememberSaveable { mutableStateOf(false) }
+                    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
                     BackHandler(enabled = showSettings || showDiagnostics) {
                         if (showDiagnostics) showDiagnostics = false else showSettings = false
                     }
@@ -174,17 +184,41 @@ class MainActivity : ComponentActivity() {
                             }
 
                             else -> {
-                                if (!current.onboardingComplete) {
-                                    WelcomeScreen { mode -> scope.launch { repository.selectMode(mode) } }
-                                } else if (showDiagnostics) {
-                                    DiagnosticsScreen(onBack = { showDiagnostics = false })
-                                } else if (showSettings) {
-                                    SettingsScreen(current, repository, onBack = { showSettings = false }, onDiagnostics = {
-                                        showDiagnostics =
-                                            true
-                                    })
-                                } else {
-                                    HomeScreen(current, refresh, onSettings = { showSettings = true })
+                                val screen =
+                                    when {
+                                        !current.onboardingComplete -> AppScreen.WELCOME
+                                        showDiagnostics -> AppScreen.DIAGNOSTICS
+                                        showSettings -> AppScreen.SETTINGS
+                                        else -> AppScreen.HOME
+                                    }
+                                // A short cross-fade instead of an abrupt jump between the app's screens.
+                                AnimatedContent(
+                                    targetState = screen,
+                                    transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(120)) },
+                                    label = "screen",
+                                ) { target ->
+                                    when (target) {
+                                        AppScreen.WELCOME -> {
+                                            WelcomeScreen { mode -> scope.launch { repository.selectMode(mode) } }
+                                        }
+
+                                        AppScreen.DIAGNOSTICS -> {
+                                            DiagnosticsScreen(onBack = { showDiagnostics = false })
+                                        }
+
+                                        AppScreen.SETTINGS -> {
+                                            SettingsScreen(
+                                                current,
+                                                repository,
+                                                onBack = { showSettings = false },
+                                                onDiagnostics = { showDiagnostics = true },
+                                            )
+                                        }
+
+                                        AppScreen.HOME -> {
+                                            HomeScreen(current, refresh, onSettings = { showSettings = true })
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -202,7 +236,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun WelcomeScreen(onChoose: (UserMode) -> Unit) {
-    var page by remember { mutableIntStateOf(0) }
+    var page by rememberSaveable { mutableIntStateOf(0) }
     Page {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Скачай", Modifier.weight(1f), style = MaterialTheme.typography.headlineLarge)
@@ -294,7 +328,7 @@ private fun HomeScreen(
     onSettings: () -> Unit,
 ) {
     val context = LocalContext.current
-    var link by remember { mutableStateOf("") }
+    var link by rememberSaveable { mutableStateOf("") }
     val clipboardUrls =
         remember(refresh) {
             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -307,6 +341,7 @@ private fun HomeScreen(
             SharedUrl.allIn(text).take(20)
         }
     val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     val firstUrl = remember(link) { SharedUrl.firstIn(link) }
     val urls = remember(link) { SharedUrl.allIn(link).take(20) }
     var previewState by remember(firstUrl) { mutableStateOf<HomePreviewState>(HomePreviewState.Empty) }
@@ -361,6 +396,37 @@ private fun HomeScreen(
         )
     }
 
+    fun clipboardText(): String {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        return clipboard.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(context)
+            ?.toString()
+            .orEmpty()
+            .take(20_000)
+    }
+
+    // One tap for the common case: a single copied link goes straight to the quality choice.
+    fun pasteAndContinue() {
+        val pasted = clipboardText()
+        val found = SharedUrl.allIn(pasted).take(20)
+        when {
+            found.isEmpty() -> {
+                scope.launch { snackbar.showSnackbar("В буфере обмена нет ссылки. Скопируйте ссылку на видео или фото.") }
+            }
+
+            found.size == 1 -> {
+                link = pasted
+                openChooser(found.single())
+            }
+
+            else -> {
+                link = pasted
+            }
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         Page {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -393,18 +459,7 @@ private fun HomeScreen(
                             )
                         }
                     } else {
-                        IconButton(onClick = {
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            link =
-                                clipboard.primaryClip
-                                    ?.takeIf { it.itemCount > 0 }
-                                    ?.getItemAt(
-                                        0,
-                                    )?.coerceToText(context)
-                                    ?.toString()
-                                    .orEmpty()
-                                    .take(20_000)
-                        }) {
+                        IconButton(onClick = { link = clipboardText() }) {
                             Icon(
                                 painterResource(R.drawable.ic_paste),
                                 contentDescription = "Вставить ссылку",
@@ -444,10 +499,14 @@ private fun HomeScreen(
                     }
                 }
             }
+            // Never a dead button: with no link yet it pastes from the clipboard and continues.
             Button(
-                enabled = urls.isNotEmpty(),
                 onClick = {
-                    if (urls.size > 1) startBatchDownloads(context, urls, settings) else openChooser(urls.single())
+                    when {
+                        urls.size > 1 -> startBatchDownloads(context, urls, settings)
+                        urls.size == 1 -> openChooser(urls.single())
+                        else -> pasteAndContinue()
+                    }
                 },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
             ) {
@@ -455,7 +514,7 @@ private fun HomeScreen(
                     when {
                         urls.size > 1 -> "Продолжить · ${urls.size} ссылок"
                         urls.size == 1 -> "Выбрать качество"
-                        else -> "Вставьте ссылку"
+                        else -> "Вставить ссылку и скачать"
                     },
                 )
             }
@@ -479,7 +538,13 @@ private fun DownloadQueueSection() {
     val visible =
         entries.filter {
             it.status in
-                setOf(DownloadQueueStatus.QUEUED, DownloadQueueStatus.RUNNING, DownloadQueueStatus.PAUSED, DownloadQueueStatus.FAILED)
+                setOf(
+                    DownloadQueueStatus.QUEUED,
+                    DownloadQueueStatus.RUNNING,
+                    DownloadQueueStatus.WAITING,
+                    DownloadQueueStatus.PAUSED,
+                    DownloadQueueStatus.FAILED,
+                )
         }
     if (visible.isEmpty()) return
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -494,16 +559,26 @@ internal fun DownloadQueueCard(
     loadThumbnail: Boolean = true,
 ) {
     val context = LocalContext.current
-    val thumbnailUrl by produceState<String?>(initialValue = null, entry.url) {
+    val preview by produceState<VideoPreview?>(initialValue = null, entry.url) {
         value =
             if (loadThumbnail) {
                 withContext(Dispatchers.IO) {
-                    PreviewStore.load(context, entry.url, forDownload = true)?.preview?.thumbnailUrl
+                    PreviewStore.load(context, entry.url, forDownload = true)?.preview
                 }
             } else {
                 null
             }
     }
+    val thumbnailUrl = preview?.thumbnailUrl
+    // Until the engine reports the real name the entry only knows the site; the cached preview usually knows the title.
+    val title =
+        preview?.title?.takeIf {
+            it.isNotBlank() && entry.title ==
+                entry.url
+                    .toUri()
+                    .host
+                    ?.removePrefix("www.")
+        } ?: entry.title
     Card(
         Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
@@ -513,7 +588,7 @@ internal fun DownloadQueueCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 PreviewThumbnail(thumbnailUrl)
                 Text(
-                    entry.title,
+                    title,
                     Modifier.weight(1f).padding(start = 12.dp),
                     style = MaterialTheme.typography.titleSmall,
                     maxLines = 2,
@@ -524,6 +599,7 @@ internal fun DownloadQueueCard(
                 when (entry.status) {
                     DownloadQueueStatus.QUEUED -> "В очереди"
                     DownloadQueueStatus.RUNNING -> queueProgressLabel(context, entry)
+                    DownloadQueueStatus.WAITING -> entry.error ?: "Ждёт подключения"
                     DownloadQueueStatus.PAUSED -> "На паузе${entry.percent?.let { " · $it%" }.orEmpty()}"
                     DownloadQueueStatus.FAILED -> entry.error ?: "Не удалось скачать"
                     else -> ""
@@ -541,9 +617,9 @@ internal fun DownloadQueueCard(
                 minLines = 2,
                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             )
-            if (entry.status == DownloadQueueStatus.RUNNING || entry.status == DownloadQueueStatus.QUEUED) {
+            if (entry.status in setOf(DownloadQueueStatus.RUNNING, DownloadQueueStatus.QUEUED, DownloadQueueStatus.WAITING)) {
                 val progress = (entry.percent ?: 0).coerceIn(0, 100) / 100f
-                if (entry.percent == null) {
+                if (entry.percent == null && entry.status != DownloadQueueStatus.WAITING) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 } else {
                     LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
@@ -551,7 +627,7 @@ internal fun DownloadQueueCard(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (entry.status) {
-                    DownloadQueueStatus.RUNNING, DownloadQueueStatus.QUEUED -> {
+                    DownloadQueueStatus.RUNNING, DownloadQueueStatus.QUEUED, DownloadQueueStatus.WAITING -> {
                         TextButton(onClick = {
                             sendQueueAction(context, entry.id, DownloadService.ACTION_PAUSE)
                         }) { Text("Пауза") }
@@ -569,7 +645,10 @@ internal fun DownloadQueueCard(
                         }) { Text("Повторить") }
                     }
                 }
-                TextButton(onClick = { sendQueueAction(context, entry.id, DownloadService.ACTION_CANCEL) }) { Text("Отмена") }
+                TextButton(onClick = { sendQueueAction(context, entry.id, DownloadService.ACTION_CANCEL) }) {
+                    // A failed download has nothing left to cancel: the button only clears the card.
+                    Text(if (entry.status == DownloadQueueStatus.FAILED) "Убрать" else "Отмена")
+                }
             }
         }
     }
@@ -999,7 +1078,7 @@ private fun SettingsScreen(
             SettingsRow(
                 "Крупный режим",
                 "Увеличивает текст и упрощает чтение",
-                R.drawable.ic_info,
+                R.drawable.ic_text_size,
                 trailing = { Switch(checked = settings.largeMode, onCheckedChange = null) },
                 onClick = { scope.launch { repository.setLargeMode(!settings.largeMode) } },
             )
@@ -1319,12 +1398,25 @@ private fun AboutControls(onDiagnostics: () -> Unit) {
     val context = LocalContext.current
     val version = remember { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "—" }
     Column {
+        val updateCheck = rememberUpdateCheck()
         SettingsRow("Скачай", "Версия $version", R.drawable.ic_info)
         SectionDivider()
-        Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            UpdateCheckButton()
-            FilledTonalButton(onClick = onDiagnostics, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) { Text("Диагностика") }
-        }
+        // Ordinary rows like the rest of the settings, not two large buttons competing with the main actions.
+        SettingsRow(
+            "Проверить обновления",
+            if (updateCheck.checking) "Проверяю…" else "Скачай сам сообщает о новой версии на главном экране",
+            R.drawable.ic_download,
+            trailing = { SettingsChevron() },
+            onClick = updateCheck.start,
+        )
+        SectionDivider()
+        SettingsRow(
+            "Диагностика",
+            "Журнал последних загрузок — поможет найти причину ошибки",
+            R.drawable.ic_diagnostics,
+            trailing = { SettingsChevron() },
+            onClick = onDiagnostics,
+        )
     }
 }
 
@@ -1386,6 +1478,8 @@ private fun EngineUpdateControl(
                             }
                     } catch (error: CancellationException) {
                         throw error
+                    } catch (_: EngineUpdateRejectedException) {
+                        message = "Новая версия движка не прошла проверку подлинности и не установлена. Текущая версия работает как прежде."
                     } catch (_: Exception) {
                         message = "Не удалось обновить движок. Проверьте интернет и попробуйте снова."
                     } finally {
@@ -1662,7 +1756,7 @@ internal fun SettingsCardPreview(section: SettingsPreviewSection) {
                         SettingsRow(
                             "Крупный режим",
                             "Увеличивает текст и упрощает чтение",
-                            R.drawable.ic_info,
+                            R.drawable.ic_text_size,
                             trailing = { Switch(checked = true, onCheckedChange = null) },
                         )
                     }

@@ -45,20 +45,53 @@ class YtDlpHostPolicyTest {
     @Test
     fun guardedProxyRejectsLoopbackAndHostLookalikeConnectRequests() {
         GuardedYtDlpProxy(YOUTUBE_URL).use { proxy ->
-            val port = java.net.URI(proxy.url).port
+            val uri = java.net.URI(proxy.url)
             listOf("127.0.0.1:443", "youtube.com.evil.example:443").forEach { target ->
-                Socket("127.0.0.1", port).use { socket ->
-                    socket.soTimeout = 2_000
-                    OutputStreamWriter(socket.getOutputStream(), Charsets.US_ASCII).apply {
-                        write("CONNECT $target HTTP/1.1\r\nHost: $target\r\n\r\n")
-                        flush()
-                    }
-                    val status = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.US_ASCII)).readLine()
-                    assertTrue("unexpected proxy response for $target: $status", status.startsWith("HTTP/1.1 403"))
-                }
+                val status = connect(uri.port, target, authorization = basic(uri.userInfo))
+                assertTrue("unexpected proxy response for $target: $status", status.startsWith("HTTP/1.1 403"))
             }
         }
     }
+
+    @Test
+    fun guardedProxyServesOnlyTheEngineThatKnowsItsOneTimePassword() {
+        GuardedYtDlpProxy(YOUTUBE_URL).use { proxy ->
+            val uri = java.net.URI(proxy.url)
+            assertTrue(uri.userInfo.substringAfter(':').length >= 32)
+            // Another app on the phone: no password, or a guessed one. Even an allowed host is refused.
+            listOf(null, basic("skachay:guess"), basic(uri.userInfo) + "x").forEach { authorization ->
+                val status = connect(uri.port, "www.youtube.com:443", authorization)
+                assertTrue("unexpected proxy response: $status", status.startsWith("HTTP/1.1 407"))
+            }
+        }
+        GuardedYtDlpProxy(YOUTUBE_URL).use { first ->
+            GuardedYtDlpProxy(YOUTUBE_URL).use { second ->
+                assertFalse(java.net.URI(first.url).userInfo == java.net.URI(second.url).userInfo)
+            }
+        }
+    }
+
+    private fun basic(userInfo: String): String =
+        "Basic " +
+            java.util.Base64
+                .getEncoder()
+                .encodeToString(userInfo.toByteArray(Charsets.US_ASCII))
+
+    private fun connect(
+        port: Int,
+        target: String,
+        authorization: String?,
+    ): String =
+        Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 2_000
+            OutputStreamWriter(socket.getOutputStream(), Charsets.US_ASCII).apply {
+                write("CONNECT $target HTTP/1.1\r\nHost: $target\r\n")
+                if (authorization != null) write("Proxy-Authorization: $authorization\r\n")
+                write("\r\n")
+                flush()
+            }
+            BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.US_ASCII)).readLine()
+        }
 
     private companion object {
         const val YOUTUBE_URL = "https://www.youtube.com/watch?v=sample"

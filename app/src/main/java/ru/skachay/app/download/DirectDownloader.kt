@@ -11,6 +11,7 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Base64
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 
@@ -35,7 +36,10 @@ class DirectDownloader(
         require(retries in 0..5)
         val parent = requireNotNull(destination.absoluteFile.parentFile)
         require(parent.isDirectory)
-        val temporary = File.createTempFile("download-", ".part", parent)
+        // Fixed names next to the destination let a later attempt continue the finished ranges.
+        val temporary = File(parent, destination.name + PART_SUFFIX)
+        val journal = File(parent, destination.name + JOURNAL_SUFFIX)
+        var keepPartial = false
         try {
             val progress = Progress(onProgress, onFirstByte)
             val probe =
@@ -52,32 +56,46 @@ class DirectDownloader(
                             val match = Regex("bytes 0-0/(\\d+)").matchEntire(response.header("Content-Range").orEmpty())
                             val size = match?.groupValues?.get(1)?.toLongOrNull()
                             val etag = response.header("ETag")?.takeUnless { it.startsWith("W/", true) }
-                            size?.let { Probe(it, etag ?: response.header("Last-Modified"), etag) }
+                            size?.let { DirectDownloaderProbe(it, etag ?: response.header("Last-Modified"), etag) }
                         } else {
                             null
                         }
                     }
                 }
-            if (info != null) ensureSpace(parent, info.size, copies = 1, existingBytesToReplace = 0)
+            if (info != null) {
+                ensureSpace(parent, info.size, copies = 1, existingBytesToReplace = temporary.length().coerceIn(0, info.size))
+            }
             if (info == null || info.size < 2 || connections == 1) {
+                journal.delete()
                 downloadWhole(url, temporary, headers, progress, retries)
             } else {
                 try {
-                    downloadRanges(url, temporary, info, connections, headers, progress, retries)
+                    // Without a validator a later attempt cannot prove the parts belong to the same file.
+                    keepPartial = info.validator != null
+                    downloadRanges(url, temporary, journal, info, connections, headers, progress, retries)
                 } catch (error: IOException) {
                     if (Thread.currentThread().isInterrupted) throw error
                     if (error.cause !is UnusableRangeException) {
                         val status = (error.cause as? HttpStatusException)?.code
-                        if (status != null && status in setOf(401, 403, 404, 410)) throw error
+                        if (status != null && status in setOf(401, 403, 404, 410)) {
+                            keepPartial = false
+                            throw error
+                        }
                         throw IncompleteRangeTransferException(error)
                     }
+                    keepPartial = false
+                    journal.delete()
                     downloadWhole(url, temporary, headers, progress, retries)
                 }
             }
             Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            keepPartial = false
             return destination
         } finally {
-            temporary.delete()
+            if (!keepPartial) {
+                temporary.delete()
+                journal.delete()
+            }
         }
     }
 
@@ -115,22 +133,26 @@ class DirectDownloader(
     private fun downloadRanges(
         url: String,
         destination: File,
-        info: Probe,
+        journalFile: File,
+        info: DirectDownloaderProbe,
         connections: Int,
         headers: Map<String, String>,
         progress: Progress,
         retries: Int,
     ) {
         val size = info.size
-        val segments = rangeSegments(size, connections)
-        RandomAccessFile(destination, "rw").use { it.setLength(size) }
-        val executor = Executors.newFixedThreadPool(minOf(connections, segments.size))
+        val resumed = RangeJournal.read(journalFile, info).takeIf { destination.length() == size }
+        val journal = resumed ?: RangeJournal.create(journalFile, info, connections)
+        if (resumed == null) RandomAccessFile(destination, "rw").use { it.setLength(size) }
+        val segments = rangeSegments(size, journal.connections)
+        val pending = segments.indices.filter { it !in journal.completed }
+        val executor = Executors.newFixedThreadPool(minOf(connections, pending.size).coerceAtLeast(1))
         try {
-            progress.reset(size)
+            progress.reset(size, alreadyDone = journal.completed.sumOf { segments[it].last - segments[it].first + 1 })
             val tasks =
-                segments.map { segment ->
-                    val start = segment.first
-                    val end = segment.last
+                pending.map { index ->
+                    val start = segments[index].first
+                    val end = segments[index].last
                     Callable {
                         var offset = start
                         retry(retries) {
@@ -171,9 +193,11 @@ class DirectDownloader(
                                         progress.advance(read)
                                     }
                                     if (declaredLength < 0 && input.read() != -1) throw UnusableRangeException("Unexpected range data")
+                                    output.channel.force(false)
                                 }
                             }
                         }
+                        journal.markDone(index)
                     }
                 }
             val results = executor.invokeAll(tasks)
@@ -188,12 +212,6 @@ class DirectDownloader(
             executor.shutdownNow()
         }
     }
-
-    private data class Probe(
-        val size: Long,
-        val validator: String?,
-        val etag: String?,
-    )
 
     internal class HttpStatusException(
         val code: Int,
@@ -252,11 +270,17 @@ class DirectDownloader(
         private var total: Long? = null
         private var sawFirstByte = false
 
+        /** Starts counting again; a retry or fallback must not freeze the bar at the old high mark. */
         @Synchronized
-        fun reset(size: Long?) {
-            current = 0
+        fun reset(
+            size: Long?,
+            alreadyDone: Long = 0,
+        ) {
+            current = alreadyDone
+            reported = alreadyDone
             total = size
             sawFirstByte = false
+            if (alreadyDone > 0) listener(current, total)
         }
 
         @Synchronized
@@ -271,6 +295,57 @@ class DirectDownloader(
                 listener(current, total)
             }
         }
+    }
+}
+
+/**
+ * Records which ranges of a `.part` file are complete, so another attempt fetches only the rest. It is trusted only
+ * while the server reports the same size and validator.
+ */
+private class RangeJournal private constructor(
+    private val file: File,
+    val connections: Int,
+    val completed: Set<Int>,
+) {
+    @Synchronized
+    fun markDone(index: Int) {
+        file.appendText("$index\n")
+    }
+
+    companion object {
+        private const val VERSION = "v1"
+
+        fun create(
+            file: File,
+            info: DirectDownloaderProbe,
+            connections: Int,
+        ): RangeJournal {
+            file.writeText("$VERSION ${info.size} $connections ${encode(requireNotNull(info.validator))}\n")
+            return RangeJournal(file, connections, emptySet())
+        }
+
+        fun read(
+            file: File,
+            info: DirectDownloaderProbe,
+        ): RangeJournal? {
+            val validator = info.validator ?: return null
+            val lines = runCatching { file.readLines() }.getOrNull() ?: return null
+            val header = lines.firstOrNull()?.split(' ') ?: return null
+            if (header.size != 4 || header[0] != VERSION) return null
+            if (header[1].toLongOrNull() != info.size || header[3] != encode(validator)) return null
+            val connections = header[2].toIntOrNull()?.takeIf { it in 1..16 } ?: return null
+            val count = rangeSegments(info.size, connections).size
+            val completed =
+                lines
+                    .drop(1)
+                    .mapNotNull { it.trim().toIntOrNull() }
+                    .filter { it in 0 until count }
+                    .toSet()
+            return RangeJournal(file, connections, completed)
+        }
+
+        private fun encode(value: String): String =
+            Base64.getUrlEncoder().withoutPadding().encodeToString(value.toByteArray(Charsets.UTF_8))
     }
 }
 
@@ -332,3 +407,11 @@ internal fun rangeSegments(
 }
 
 private const val MAX_RANGE_PARTS = 4_096
+internal const val PART_SUFFIX = ".part"
+internal const val JOURNAL_SUFFIX = ".ranges"
+
+internal data class DirectDownloaderProbe(
+    val size: Long,
+    val validator: String?,
+    val etag: String?,
+)

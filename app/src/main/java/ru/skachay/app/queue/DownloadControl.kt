@@ -7,6 +7,8 @@ internal class DownloadControl {
 
     @Volatile private var paused = false
 
+    @Volatile private var heldForNetwork = false
+
     @Volatile private var cancelled = false
 
     fun pause() {
@@ -20,21 +22,36 @@ internal class DownloadControl {
         }
     }
 
+    /** Stops the transfer at its next checkpoint without counting as a pause the user chose. */
+    fun holdForNetwork() {
+        heldForNetwork = true
+    }
+
+    fun releaseNetworkHold() {
+        synchronized(lock) {
+            heldForNetwork = false
+            lock.notifyAll()
+        }
+    }
+
     fun cancel() {
         synchronized(lock) {
             cancelled = true
             paused = false
+            heldForNetwork = false
             lock.notifyAll()
         }
     }
 
     fun isPaused(): Boolean = paused
 
+    fun isHeldForNetwork(): Boolean = heldForNetwork
+
     fun isCancelled(): Boolean = cancelled
 
     fun checkpoint() {
         synchronized(lock) {
-            while (paused && !cancelled) {
+            while ((paused || heldForNetwork) && !cancelled) {
                 try {
                     lock.wait()
                 } catch (interrupted: InterruptedException) {

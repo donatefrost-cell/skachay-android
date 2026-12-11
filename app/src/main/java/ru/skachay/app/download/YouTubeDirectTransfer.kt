@@ -51,6 +51,12 @@ internal object YouTubeDirectTransfer {
             parts.mapIndexed { index, format ->
                 val file = File(directory, "youtube-$index.${format.extension}")
                 onStage(DownloadStage.TRANSFER)
+                if (format.sizeBytes != null && file.isFile && file.length() == format.sizeBytes) {
+                    // Finished by an earlier attempt of this same request: the job folder is per request and format.
+                    completedBytes += file.length()
+                    onProgress(completedBytes, expectedTotal)
+                    return@mapIndexed file
+                }
                 val mediaDownloader =
                     MediaDownloadClient.forSource("https://youtube.com")
                         ?: throw IOException("Unsupported YouTube media source")

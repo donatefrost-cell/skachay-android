@@ -20,9 +20,14 @@ import ru.skachay.app.download.YtDlpRuntime
 import ru.skachay.app.queue.DownloadQueueDatabase
 import ru.skachay.app.recipes.RecipeStore
 import ru.skachay.app.recipes.RecipeWorker
+import ru.skachay.app.updates.UpdateDownloader
 import ru.skachay.app.updates.UpdateWorker
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+
+private const val STALE_PARTIAL_DOWNLOAD_MS = 3 * 24 * 60 * 60 * 1000L
+private val JOB_FOLDER_NAME = Regex(DownloadService.JOB_DIRECTORY_PREFIX + "\\d+-[0-9a-f]{12}")
 
 class SkachayApp :
     Application(),
@@ -44,6 +49,12 @@ class SkachayApp :
                     DownloadQueueDatabase.get(this@SkachayApp).queue().markInterrupted(processStartedAt, System.currentTimeMillis())
                 }
             }.onFailure { Log.w("Skachay", "Не удалось восстановить очередь после перезапуска: ${it.javaClass.simpleName}") }
+        }
+        maintenance.execute {
+            runCatching { cleanUpStalePartialDownloads() }
+                .onFailure { Log.w("Skachay", "Не удалось очистить старые части загрузок: ${it.javaClass.simpleName}") }
+            runCatching { UpdateDownloader.removeStale(this) }
+                .onFailure { Log.w("Skachay", "Не удалось удалить старый файл обновления: ${it.javaClass.simpleName}") }
         }
         val recipes =
             PeriodicWorkRequest
@@ -71,6 +82,19 @@ class SkachayApp :
                 Log.w("Skachay", "Не удалось обновить движок: ${error.javaClass.simpleName}")
             }
         }, 1, 24 * 60L, TimeUnit.MINUTES)
+    }
+
+    /** Partial files are kept so a retry can continue; drop the ones nobody came back for. */
+    private fun cleanUpStalePartialDownloads() {
+        val cutoff = System.currentTimeMillis() - STALE_PARTIAL_DOWNLOAD_MS
+        cacheDir
+            .listFiles { file -> file.isDirectory && file.name.startsWith(DownloadService.JOB_DIRECTORY_PREFIX) }
+            .orEmpty()
+            .forEach { folder ->
+                val legacyFolder = !JOB_FOLDER_NAME.matches(folder.name)
+                val newest = folder.walkTopDown().maxOfOrNull(File::lastModified) ?: 0L
+                if (legacyFolder || newest < cutoff) folder.deleteRecursively()
+            }
     }
 
     private fun enableDebugStrictMode() {

@@ -10,6 +10,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.net.InetSocketAddress
 import java.util.Collections
 import java.util.concurrent.Executors
@@ -158,6 +159,159 @@ class DirectDownloaderTest {
             server.stop(0)
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun nextAttemptContinuesFinishedRangesInsteadOfStartingOver() {
+        val content = ByteArray(4096) { (it % 251).toByte() }
+        val failSecondHalf = AtomicBoolean(true)
+        val requested = Collections.synchronizedList(mutableListOf<String>())
+        val server =
+            rangeServer(content, etag = { "\"fixed\"" }) { range ->
+                requested.add(range)
+                range == "bytes=2048-4095" && failSecondHalf.get()
+            }
+        try {
+            val folder = temp.newFolder("resume-later")
+            val output = File(folder, "video.mp4")
+            val url = "http://127.0.0.1:${server.address.port}/file"
+            assertThrows(IncompleteRangeTransferException::class.java) {
+                DirectDownloader(OkHttpClient(), retryDelay = { }).download(url, output, connections = 2, retries = 0)
+            }
+            assertTrue("Finished parts must stay for the next attempt", File(folder, "video.mp4.part").isFile)
+
+            failSecondHalf.set(false)
+            requested.clear()
+            val updates = Collections.synchronizedList(mutableListOf<Long>())
+            DirectDownloader(OkHttpClient(), retryDelay = { })
+                .download(url, output, connections = 2, retries = 0) { received, _ -> updates.add(received) }
+
+            assertArrayEquals(content, output.readBytes())
+            assertEquals(listOf("bytes=0-0", "bytes=2048-4095"), requested.toList())
+            assertEquals("Progress starts from the bytes already on disk", 2048L, updates.first())
+            assertEquals(listOf("video.mp4"), folder.list()!!.toList())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun changedFileIsDownloadedAgainFromTheStart() {
+        val content = ByteArray(4096) { (it % 241).toByte() }
+        val version = AtomicInteger(1)
+        val failSecondHalf = AtomicBoolean(true)
+        val requested = Collections.synchronizedList(mutableListOf<String>())
+        val server =
+            rangeServer(content, etag = { "\"v${version.get()}\"" }) { range ->
+                requested.add(range)
+                range == "bytes=2048-4095" && failSecondHalf.get()
+            }
+        try {
+            val folder = temp.newFolder("changed-later")
+            val output = File(folder, "video.mp4")
+            val url = "http://127.0.0.1:${server.address.port}/file"
+            assertThrows(IncompleteRangeTransferException::class.java) {
+                DirectDownloader(OkHttpClient(), retryDelay = { }).download(url, output, connections = 2, retries = 0)
+            }
+            version.set(2)
+            failSecondHalf.set(false)
+            requested.clear()
+            DirectDownloader(OkHttpClient(), retryDelay = { }).download(url, output, connections = 2, retries = 0)
+
+            assertArrayEquals(content, output.readBytes())
+            assertTrue("Old parts must not be reused once the validator changes", "bytes=0-2047" in requested)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun progressMovesAgainAfterFallingBackToAWholeDownload() {
+        val content = ByteArray(64 * 1024) { (it % 233).toByte() }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val executor = Executors.newCachedThreadPool()
+        server.executor = executor
+        server.createContext("/file") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range")
+            val bounds = Regex("bytes=(\\d+)-(\\d+)").matchEntire(range.orEmpty())
+            if (bounds == null) {
+                exchange.sendResponseHeaders(200, content.size.toLong())
+                exchange.responseBody.use { body ->
+                    content.toList().chunked(4096).forEach {
+                        body.write(it.toByteArray())
+                        body.flush()
+                    }
+                }
+            } else {
+                val start = bounds.groupValues[1].toInt()
+                val end = bounds.groupValues[2].toInt()
+                exchange.responseHeaders.add("ETag", "\"fixed\"")
+                exchange.responseHeaders.add("Content-Range", "bytes $start-$end/${content.size}")
+                if (start == 0 && end == 0) {
+                    exchange.sendResponseHeaders(206, 1)
+                    exchange.responseBody.use { it.write(content, 0, 1) }
+                } else {
+                    // Chunked body with one byte too many: the range is unusable after its data was counted.
+                    exchange.sendResponseHeaders(206, 0)
+                    exchange.responseBody.use {
+                        it.write(content, start, end - start + 1)
+                        it.write(0)
+                    }
+                }
+            }
+        }
+        server.start()
+        try {
+            val output = temp.newFile("fallback-progress.bin")
+            val updates = Collections.synchronizedList(mutableListOf<Long>())
+            DirectDownloader(OkHttpClient(), retryDelay = { })
+                .download("http://127.0.0.1:${server.address.port}/file", output, connections = 2) { received, _ -> updates.add(received) }
+
+            assertArrayEquals(content, output.readBytes())
+            val restart = updates.zipWithNext().indexOfFirst { (before, after) -> after < before }
+            assertTrue("The whole download must report its own progress, got $updates", restart >= 0)
+            assertTrue("Expected several updates after the restart, got $updates", updates.size - restart > 3)
+            assertEquals(content.size.toLong(), updates.last())
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+        }
+    }
+
+    private fun rangeServer(
+        content: ByteArray,
+        etag: () -> String,
+        fail: (String) -> Boolean,
+    ): HttpServer {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/file") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range").orEmpty()
+            val bounds = Regex("bytes=(\\d+)-(\\d+)").matchEntire(range)
+            val ifRange = exchange.requestHeaders.getFirst("If-Range")
+            when {
+                fail(range) -> {
+                    exchange.sendResponseHeaders(500, -1)
+                    exchange.close()
+                }
+
+                bounds == null || (ifRange != null && ifRange != etag()) -> {
+                    exchange.sendResponseHeaders(200, content.size.toLong())
+                    exchange.responseBody.use { it.write(content) }
+                }
+
+                else -> {
+                    val start = bounds.groupValues[1].toInt()
+                    val end = bounds.groupValues[2].toInt()
+                    exchange.responseHeaders.add("ETag", etag())
+                    exchange.responseHeaders.add("Content-Range", "bytes $start-$end/${content.size}")
+                    exchange.sendResponseHeaders(206, (end - start + 1).toLong())
+                    exchange.responseBody.use { it.write(content, start, end - start + 1) }
+                }
+            }
+        }
+        server.start()
+        return server
     }
 
     @Test

@@ -19,7 +19,7 @@ class UpdateDownloaderInstrumentedTest {
         val version = ReleaseStore.currentVersion(context)
         val updateFile = File(context.cacheDir, "updates/update.apk")
         updateFile.delete()
-        val downloader = UpdateDownloader(context) { _, target -> installedApk.copyTo(target, overwrite = true) }
+        val downloader = UpdateDownloader(context) { _, target, _ -> installedApk.copyTo(target, overwrite = true) }
         val digest = ArchiveValidation.sha256(installedApk)
         val release =
             ReleaseInfo(

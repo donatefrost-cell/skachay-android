@@ -63,7 +63,8 @@ class DownloadNotificationStateTest {
 
         val snapshot = state.complete(101, "first done")
 
-        assertTrue(snapshot.detachForeground)
+        assertTrue(snapshot.foregroundReleased)
+        assertEquals(101, snapshot.released)
         assertEquals(202, snapshot.foregroundId)
         assertEquals("first done", snapshot.completed?.second)
         assertEquals(mapOf(202 to "second progress"), snapshot.active)
@@ -78,7 +79,8 @@ class DownloadNotificationStateTest {
 
         val snapshot = state.complete(101, "done")
 
-        assertTrue(snapshot.detachForeground)
+        assertTrue(snapshot.foregroundReleased)
+        assertEquals(101, snapshot.released)
         assertNull(snapshot.foregroundId)
         assertEquals("done", snapshot.completed?.second)
         assertTrue(snapshot.active.isEmpty())
@@ -93,10 +95,53 @@ class DownloadNotificationStateTest {
 
         val snapshot = state.discard(202)
 
+        assertFalse(snapshot.foregroundReleased)
+        assertEquals(202, snapshot.released)
         assertEquals(101, snapshot.foregroundId)
         assertEquals(mapOf(101 to "first"), snapshot.active)
         assertNull(snapshot.completed)
         assertFalse(snapshot.showSummary)
+    }
+
+    @Test
+    fun completingABackgroundRowReleasesOnlyThatRow() {
+        val state = DownloadNotificationState<String>()
+        state.start(101, "first")
+        state.start(202, "second")
+
+        val snapshot = state.complete(202, "second done")
+
+        assertFalse(snapshot.foregroundReleased)
+        assertEquals(202, snapshot.released)
+        assertEquals(101, snapshot.foregroundId)
+        assertEquals(202 to "second done", snapshot.completed)
+    }
+
+    @Test
+    fun progressUpdatesDoNotReleaseAnyRow() {
+        val state = DownloadNotificationState<String>()
+        state.start(101, "0%")
+
+        val snapshot = state.update(101, "50%")
+
+        assertNull(snapshot.released)
+        assertFalse(snapshot.foregroundReleased)
+        assertEquals(101, snapshot.changed)
+    }
+
+    @Test
+    fun finalRowsUseTheirOwnIdsSoTheSystemCannotOverwriteThem() {
+        val ids = (0 until 2_000).map { DownloadNotificationId.from("request-$it") }
+        val finals = ids.map(DownloadNotificationId::finalFor)
+
+        ids.zip(finals).forEach { (id, final) ->
+            assertNotEquals(id, final)
+            assertEquals(final, DownloadNotificationId.finalFor(id))
+            assertTrue(final > DownloadNotificationId.MAX_DOWNLOAD_ID)
+            assertNotEquals(Int.MAX_VALUE, final)
+        }
+        assertTrue(finals.none { it in ids })
+        assertNotEquals(Int.MAX_VALUE, DownloadNotificationId.finalFor(DownloadNotificationId.MAX_DOWNLOAD_ID))
     }
 
     @Test
