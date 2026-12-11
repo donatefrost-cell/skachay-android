@@ -7,8 +7,13 @@ internal data class DownloadNotificationSnapshot<T>(
     val foregroundId: Int?,
     val active: Map<Int, T>,
     val totalCount: Int,
-    val detachForeground: Boolean = false,
+    /** The row that left the active set; its progress notification must be withdrawn. */
+    val released: Int? = null,
+    /** The released row was the one the system posts for the foreground service. */
+    val foregroundReleased: Boolean = false,
     val completed: Pair<Int, T>? = null,
+    /** Only this row changed; other rows need not be posted again. */
+    val changed: Int? = null,
 ) {
     val showSummary: Boolean get() = active.size > 1
 }
@@ -42,8 +47,9 @@ internal class DownloadNotificationState<T> {
         id: Int,
         notification: T,
     ): DownloadNotificationSnapshot<T> {
-        if (id in active) active[id] = notification
-        return currentSnapshot()
+        if (id !in active) return currentSnapshot()
+        active[id] = notification
+        return currentSnapshot(changed = id)
     }
 
     @Synchronized
@@ -54,7 +60,7 @@ internal class DownloadNotificationState<T> {
         if (active.remove(id) == null) return currentSnapshot(completed = id to notification)
         val wasForeground = foregroundId == id
         if (wasForeground) foregroundId = active.keys.firstOrNull()
-        return currentSnapshot(detachForeground = wasForeground, completed = id to notification)
+        return currentSnapshot(released = id, foregroundReleased = wasForeground, completed = id to notification)
     }
 
     @Synchronized
@@ -62,7 +68,7 @@ internal class DownloadNotificationState<T> {
         if (active.remove(id) == null) return currentSnapshot()
         val wasForeground = foregroundId == id
         if (wasForeground) foregroundId = active.keys.firstOrNull()
-        return currentSnapshot(detachForeground = wasForeground)
+        return currentSnapshot(released = id, foregroundReleased = wasForeground)
     }
 
     @Synchronized
@@ -70,24 +76,35 @@ internal class DownloadNotificationState<T> {
 
     @Synchronized
     fun currentSnapshot(
-        detachForeground: Boolean = false,
+        released: Int? = null,
+        foregroundReleased: Boolean = false,
         completed: Pair<Int, T>? = null,
+        changed: Int? = null,
     ): DownloadNotificationSnapshot<T> =
         DownloadNotificationSnapshot(
             foregroundId = foregroundId,
             active = active.toMap(),
             totalCount = totalCount,
-            detachForeground = detachForeground,
+            released = released,
+            foregroundReleased = foregroundReleased,
             completed = completed,
+            changed = changed,
         )
 }
 
 internal object DownloadNotificationId {
     const val MAX_DOWNLOAD_ID = 0x3FFF_FFFF
+    private const val FINAL_BASE = 0x4000_0000
 
     fun from(identity: String): Int {
         val bytes = MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
         val candidate = ByteBuffer.wrap(bytes, 0, Int.SIZE_BYTES).int and MAX_DOWNLOAD_ID
         return candidate.coerceAtLeast(2)
     }
+
+    /**
+     * The finished, failed or "already saved" row of a request. It never shares an ID with the progress row, because
+     * Android posts the foreground service's progress row asynchronously and a late post would overwrite the result.
+     */
+    fun finalFor(id: Int): Int = FINAL_BASE + id.coerceIn(2, MAX_DOWNLOAD_ID) - 1
 }

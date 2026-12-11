@@ -1,5 +1,6 @@
 package ru.skachay.app.updates
 
+import android.os.Build
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -23,6 +24,8 @@ internal fun interface ReleaseSource {
 }
 
 internal class ReleaseFetcher(
+    private val supportedAbis: () -> List<String> = { Build.SUPPORTED_ABIS?.toList().orEmpty() },
+    // Last, so tests can pass the release JSON as a trailing lambda.
     private val source: ReleaseSource = GithubReleaseSource(),
 ) {
     fun check(currentVersion: Int): ReleaseCheck {
@@ -32,7 +35,7 @@ internal class ReleaseFetcher(
             } catch (_: IOException) {
                 null
             } ?: return ReleaseCheck.Unavailable
-        val release = ReleaseParser.parse(json, 0) ?: return ReleaseCheck.Unavailable
+        val release = ReleaseParser.parse(json, 0, supportedAbis()) ?: return ReleaseCheck.Unavailable
         return if (release.versionCode > currentVersion) ReleaseCheck.Found(release) else ReleaseCheck.UpToDate
     }
 

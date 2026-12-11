@@ -13,7 +13,14 @@ internal object ReleaseStore {
         val tag = prefs.getString("tag", null) ?: return null
         val url = prefs.getString("url", null) ?: return null
         val digest = prefs.getString("sha256", null)
-        return ReleaseParser.stored(tag, url, digest, currentVersion(context))
+        val size = prefs.getLong("size", 0L)
+        val notes =
+            prefs
+                .getString("notes", null)
+                ?.split('\n')
+                ?.filter { it.isNotBlank() }
+                .orEmpty()
+        return ReleaseParser.stored(tag, url, digest, currentVersion(context), size, notes)
     }
 
     fun check(context: Context): ReleaseCheck {
@@ -26,6 +33,8 @@ internal object ReleaseStore {
                         putString("tag", result.release.tag)
                         putString("url", result.release.downloadUrl)
                         putString("sha256", result.release.sha256)
+                        putLong("size", result.release.sizeBytes ?: 0L)
+                        putString("notes", result.release.notes.joinToString("\n"))
                     }
             }
 

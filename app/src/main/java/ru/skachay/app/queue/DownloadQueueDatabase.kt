@@ -32,6 +32,9 @@ internal data class DownloadQueueEntry(
 internal object DownloadQueueStatus {
     const val QUEUED = "QUEUED"
     const val RUNNING = "RUNNING"
+
+    /** Running, but held until the network it needs returns; `error` holds the reason shown to the user. */
+    const val WAITING = "WAITING"
     const val PAUSED = "PAUSED"
     const val COMPLETE = "COMPLETE"
     const val FAILED = "FAILED"
@@ -46,11 +49,11 @@ internal interface DownloadQueueDao {
     @Query("SELECT * FROM download_queue WHERE id = :id LIMIT 1")
     suspend fun get(id: Int): DownloadQueueEntry?
 
-    @Query("SELECT * FROM download_queue WHERE status IN ('QUEUED', 'RUNNING', 'PAUSED', 'FAILED') ORDER BY createdAt ASC")
+    @Query("SELECT * FROM download_queue WHERE status IN ('QUEUED', 'RUNNING', 'WAITING', 'PAUSED', 'FAILED') ORDER BY createdAt ASC")
     suspend fun getRecoverable(): List<DownloadQueueEntry>
 
     @Query(
-        "UPDATE download_queue SET status = 'FAILED', error = 'Загрузка была прервана. Нажмите «Повторить».', updatedAt = :updatedAt WHERE status IN ('QUEUED', 'RUNNING') AND updatedAt < :startedAt",
+        "UPDATE download_queue SET status = 'FAILED', error = 'Загрузка была прервана. Нажмите «Повторить».', updatedAt = :updatedAt WHERE status IN ('QUEUED', 'RUNNING', 'WAITING') AND updatedAt < :startedAt",
     )
     suspend fun markInterrupted(
         startedAt: Long,

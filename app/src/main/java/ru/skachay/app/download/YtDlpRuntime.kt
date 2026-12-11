@@ -27,7 +27,6 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.locks.ReentrantReadWriteLock
-import java.util.zip.ZipFile
 import kotlin.concurrent.read
 import kotlin.concurrent.write
 
@@ -35,7 +34,6 @@ internal enum class EngineUpdateResult { UPDATED, ALREADY_CURRENT }
 
 internal object YtDlpRuntime {
     internal const val BUNDLED_VERSION = "2026.10.26"
-    private val engineVersion = Regex("""^__version__\s*=\s*['"](\d{4}\.\d{2}\.\d{2})""")
     private val initialization = Any()
     private val runtimeLock = ReentrantReadWriteLock()
 
@@ -62,17 +60,9 @@ internal object YtDlpRuntime {
     private fun installBundledEngineIfOlder(context: Context) {
         val directory = File(File(context.noBackupFilesDir, YoutubeDL.baseName), YoutubeDL.ytdlpDirName)
         val engine = File(directory, YoutubeDL.ytdlpBin)
-        val installedVersion =
-            try {
-                ZipFile(engine).use { archive ->
-                    val entry = archive.getEntry("yt_dlp/version.py") ?: return@use null
-                    archive.getInputStream(entry).bufferedReader().useLines { lines ->
-                        lines.take(12).mapNotNull { engineVersion.find(it)?.groupValues?.get(1) }.firstOrNull()
-                    }
-                }
-            } catch (_: IOException) {
-                null
-            }
+        // Android's ZipFile cannot open the engine (a shebang line precedes the zip data): the old check saw no version
+        // on Android 15 and put the bundled engine back over any update at every start of the app.
+        val installedVersion = EngineUpdater.versionOf(engine)
         if (installedVersion != null && installedVersion >= BUNDLED_VERSION) return
         val replacement = File.createTempFile("bundled-yt-dlp-", ".tmp", directory)
         try {
@@ -122,12 +112,13 @@ internal object YtDlpRuntime {
             val now = System.currentTimeMillis()
             if (onlyIfDue && now - prefs.getLong("last_update_attempt", 0) < DAY_MS) return@write null
             prefs.edit { putLong("last_update_attempt", now) }
-            val source =
-                when (channel) {
-                    EngineChannel.STABLE -> YoutubeDL.UpdateChannel.STABLE
-                    EngineChannel.NIGHTLY -> YoutubeDL.UpdateChannel.NIGHTLY
-                }
-            YoutubeDL.updateYoutubeDL(context.applicationContext, source)
+            // Our own updater instead of YoutubeDL.updateYoutubeDL: the library installs the download without any checksum.
+            val engine = File(File(File(context.noBackupFilesDir, YoutubeDL.baseName), YoutubeDL.ytdlpDirName), YoutubeDL.ytdlpBin)
+            if (EngineUpdater().update(channel, engine, EngineUpdater.versionOf(engine))) {
+                YoutubeDL.UpdateStatus.DONE
+            } else {
+                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE
+            }
         }
     }
 

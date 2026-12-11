@@ -21,14 +21,14 @@ dependencyLocking {
 // Patch build-tool transitive dependencies because CI scans the complete lockfile, including lint/ktlint classpaths.
 configurations.configureEach {
     resolutionStrategy.force(
-        "ch.qos.logback:logback-classic:1.5.34",
-        "ch.qos.logback:logback-core:1.5.34",
+        "ch.qos.logback:logback-classic:1.6.6",
+        "ch.qos.logback:logback-core:1.6.6",
         "com.google.guava:guava:33.7.2-jre",
-        "org.apache.commons:commons-lang3:3.18.0",
-        "org.apache.httpcomponents:httpclient:4.5.13",
-        "org.bouncycastle:bcpkix-jdk18on:1.85",
-        "org.bouncycastle:bcprov-jdk18on:1.85",
-        "org.bouncycastle:bcutil-jdk18on:1.85",
+        "org.apache.commons:commons-lang3:3.21.0",
+        "org.apache.httpcomponents:httpclient:4.5.14",
+        "org.bouncycastle:bcpkix-jdk18on:1.86",
+        "org.bouncycastle:bcprov-jdk18on:1.86",
+        "org.bouncycastle:bcutil-jdk18on:1.86",
     )
 }
 
@@ -44,6 +44,12 @@ require(Regex("\\d{1,4}\\.\\d{1,3}(?:\\.\\d{1,3})?").matches(releaseVersion)) {
 val releaseParts = releaseVersion.split('.').map(String::toInt)
 val releaseCode = releaseParts[0] * 1_000_000 + releaseParts[1] * 1_000 + releaseParts.getOrElse(2) { 0 }
 require(releaseParts[0] <= 2099 && releaseCode in 1..2_100_000_000) { "Недопустимый номер версии" }
+
+val testX86 = providers.gradleProperty("testX86").orNull == "true"
+
+// Release CI passes -PabiSplits=true: one APK per ARM ABI plus the universal APK that older versions update from.
+val abiSplits = providers.gradleProperty("abiSplits").orNull == "true"
+val targetAbis = if (testX86) listOf("x86_64") else listOf("arm64-v8a", "armeabi-v7a")
 
 val signingNames =
     listOf(
@@ -72,13 +78,24 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         testInstrumentationRunnerArguments["disableAnalytics"] = "true"
 
-        ndk {
-            abiFilters += if (providers.gradleProperty("testX86").orNull == "true") listOf("x86_64") else listOf("arm64-v8a", "armeabi-v7a")
+        if (!abiSplits) {
+            ndk {
+                abiFilters += targetAbis
+            }
         }
         externalNativeBuild {
             cmake {
                 arguments += "-DANDROID_STL=c++_shared"
             }
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = abiSplits
+            reset()
+            include(*targetAbis.toTypedArray())
+            isUniversalApk = true
         }
     }
 
@@ -105,7 +122,9 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("production")
         }
     }
@@ -134,6 +153,10 @@ android {
 
     packaging {
         jniLibs.useLegacyPackaging = true
+        if (abiSplits) {
+            // Without ndk.abiFilters the universal APK would also carry the engine's x86 libraries (about 100 MB).
+            jniLibs.excludes += listOf("x86", "x86_64", "arm64-v8a", "armeabi-v7a").filter { it !in targetAbis }.map { "lib/$it/**" }
+        }
     }
 
     compileOptions {

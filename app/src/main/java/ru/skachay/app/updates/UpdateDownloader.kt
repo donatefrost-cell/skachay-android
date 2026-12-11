@@ -17,28 +17,47 @@ internal class InvalidUpdateException : IOException("Update package or signature
 
 internal class UpdateDownloader(
     private val context: Context,
-    private val downloadAsset: (String, File) -> Unit = { url, target ->
+    private val downloadAsset: (String, File, (Long, Long?) -> Unit) -> Unit = { url, target, onProgress ->
         val client =
             UrlNetworkPolicy.publicHttpsClient(
                 callTimeoutSeconds = 60 * 60,
                 allowedRedirectHostSuffixes = setOf("github.com", "githubusercontent.com"),
             )
-        DirectDownloader(client).download(url, target, connections = 4)
+        DirectDownloader(client).download(url, target, connections = 4, onProgress = onProgress)
     },
 ) {
-    fun download(release: ReleaseInfo): Uri {
-        val directory = File(context.cacheDir, "updates")
+    fun download(
+        release: ReleaseInfo,
+        onProgress: (Long, Long?) -> Unit = { _, _ -> },
+    ): Uri {
+        val directory = File(context.cacheDir, UPDATE_FOLDER)
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Could not create update folder")
         val temporary = File(directory, "download.apk")
         val result = File(directory, "update.apk")
+        // An APK checked earlier for this same release is reused instead of downloaded again.
+        if (result.isFile &&
+            ArchiveValidation.matchesSha256(ArchiveValidation.sha256(result), release.sha256) &&
+            validateArchive(result, release.versionCode)
+        ) {
+            return FileProvider.getUriForFile(context, "${context.packageName}.files", result)
+        }
         try {
-            downloadAsset(release.downloadUrl, temporary)
+            downloadAsset(release.downloadUrl, temporary, onProgress)
             if (!ArchiveValidation.matchesSha256(ArchiveValidation.sha256(temporary), release.sha256)) throw InvalidUpdateException()
             if (!validateArchive(temporary, release.versionCode)) throw InvalidUpdateException()
             Files.move(temporary.toPath(), result.toPath(), StandardCopyOption.REPLACE_EXISTING)
             return FileProvider.getUriForFile(context, "${context.packageName}.files", result)
         } finally {
             temporary.delete()
+        }
+    }
+
+    companion object {
+        private const val UPDATE_FOLDER = "updates"
+
+        /** Removes a downloaded APK once there is no newer release to install from it. */
+        fun removeStale(context: Context) {
+            if (ReleaseStore.available(context) == null) File(context.cacheDir, UPDATE_FOLDER).deleteRecursively()
         }
     }
 

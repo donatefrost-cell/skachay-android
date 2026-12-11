@@ -117,10 +117,13 @@ internal fun RecentMedia(
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.titleLarge,
             )
-            TextButton(onClick = {
-                selecting = !selecting
-                selectedUris = emptySet()
-            }, modifier = Modifier.heightIn(min = 48.dp)) { Text(if (selecting) "Готово" else "Выбрать") }
+            // Nothing to select in an empty list, so the button only appears once there are files.
+            if (files.isNotEmpty() || selecting) {
+                TextButton(onClick = {
+                    selecting = !selecting
+                    selectedUris = emptySet()
+                }, modifier = Modifier.heightIn(min = 48.dp)) { Text(if (selecting) "Готово" else "Выбрать") }
+            }
         }
         if (selecting && selectedFiles.isNotEmpty()) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -129,7 +132,7 @@ internal fun RecentMedia(
             }
         }
         if (files.isEmpty()) {
-            Text("Здесь появятся сохранённые файлы.", style = MaterialTheme.typography.bodyMedium)
+            HowItWorksCard()
         } else {
             OutlinedTextField(
                 value = query,
@@ -364,5 +367,29 @@ private fun openFile(
         )
     } catch (_: ActivityNotFoundException) {
         Toast.makeText(context, "Не удалось открыть файл. Найдите его в галерее", Toast.LENGTH_LONG).show()
+    }
+}
+
+/** Shown while nothing has been saved yet: the three steps a first-time user needs instead of an empty list. */
+@Composable
+internal fun HowItWorksCard() {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Как это работает", style = MaterialTheme.typography.titleMedium)
+            listOf(
+                "В YouTube, Instagram, TikTok или браузере нажмите «Поделиться» и выберите «Скачай». Или скопируйте ссылку и вставьте её выше.",
+                "Выберите качество — видео, только звук или фото.",
+                "Файл сохранится на телефон — его можно открыть отсюда или из галереи.",
+            ).forEachIndexed { index, step ->
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("${index + 1}", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                    Text(step, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
     }
 }

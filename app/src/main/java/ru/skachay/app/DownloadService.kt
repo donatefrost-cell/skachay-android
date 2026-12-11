@@ -10,8 +10,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.media.MediaMetadataRetriever
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -65,6 +63,10 @@ import ru.skachay.app.download.YouTubeDirectTransfer
 import ru.skachay.app.download.YouTubeFormatSelector
 import ru.skachay.app.download.YouTubePlaylistLink
 import ru.skachay.app.download.YtDlpRuntime
+import ru.skachay.app.network.NetworkGate
+import ru.skachay.app.network.NetworkRequirement
+import ru.skachay.app.network.NetworkWait
+import ru.skachay.app.network.RetryAfterNetwork
 import ru.skachay.app.network.UrlNetworkPolicy
 import ru.skachay.app.notifications.DownloadNotificationId
 import ru.skachay.app.notifications.DownloadNotificationSnapshot
@@ -81,7 +83,7 @@ import ru.skachay.app.settings.Quality
 import ru.skachay.app.settings.SettingsRepository
 import java.io.File
 import java.io.IOException
-import java.util.UUID
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -93,8 +95,12 @@ private class SocialPreviewUnavailable : IOException()
 
 private class WifiOnlyRequiredException : IOException()
 
+private class NetworkUnavailableException : IOException("No network connection")
+
 class DownloadService : Service() {
     private val scheduler = Executors.newSingleThreadExecutor()
+
+    @Volatile private var stoppedBySystemLimit = false
     private val thumbnailExecutor = Executors.newFixedThreadPool(2)
     private val executor = ThreadPoolExecutor(2, 4, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue())
     private val downloader = MediaDownloadClient.downloader
@@ -104,6 +110,7 @@ class DownloadService : Service() {
     private val controls = ConcurrentHashMap<Int, DownloadControl>()
     private val jobThreads = ConcurrentHashMap<Int, Thread>()
     private val queueDao by lazy { DownloadQueueDatabase.get(this).queue() }
+    private val networkGate by lazy { NetworkGate(this) }
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
     private val notificationCenter by lazy {
         DownloadNotificationCenter(this, notifications, ::groupSummaryNotification, GROUP_SUMMARY_ID)
@@ -279,34 +286,45 @@ class DownloadService : Service() {
                                 ?.let { notifySafely(id, pausedNotification(it)) }
                         }
                         control.checkpoint()
-                        download(
-                            url,
-                            id,
-                            settings.copy(quality = overrideQuality ?: settings.qualityForUrl(url)),
-                            usePreview,
-                            formatId,
-                            videoOnly,
-                            socialPreviewId,
-                            selectedItems,
-                            fileName,
-                            audioExport,
-                            audioBitrate,
-                            subtitleLanguage,
-                            subtitleAutomatic,
-                            embedSubtitles,
-                            embedThumbnail,
-                            allowPlaylist,
-                            playlistAudioOnly,
-                            requestedFolderUri,
-                            true,
-                            control,
-                        )
+                        var networkRetries = 0
+                        while (true) {
+                            try {
+                                download(
+                                    url,
+                                    id,
+                                    settings.copy(quality = overrideQuality ?: settings.qualityForUrl(url)),
+                                    usePreview,
+                                    formatId,
+                                    videoOnly,
+                                    socialPreviewId,
+                                    selectedItems,
+                                    fileName,
+                                    audioExport,
+                                    audioBitrate,
+                                    subtitleLanguage,
+                                    subtitleAutomatic,
+                                    embedSubtitles,
+                                    embedThumbnail,
+                                    allowPlaylist,
+                                    playlistAudioOnly,
+                                    requestedFolderUri,
+                                    true,
+                                    control,
+                                    networkRetries,
+                                )
+                                break
+                            } catch (_: RetryAfterNetwork) {
+                                networkRetries++
+                                control.checkpoint()
+                            }
+                        }
                     } catch (error: Exception) {
                         if (control.isCancelled()) {
                             updateQueueStatus(id, DownloadQueueStatus.CANCELLED)
                         } else {
                             Log.w("SkachayDownload", "Очередь ${providerFor(url).label}: ${diagnosticTechnicalSummary(error)}")
-                            updateQueueStatus(id, DownloadQueueStatus.FAILED, diagnosticError(providerFor(url), error))
+                            val reason = if (stoppedBySystemLimit) SYSTEM_LIMIT_MESSAGE else diagnosticError(providerFor(url), error)
+                            updateQueueStatus(id, DownloadQueueStatus.FAILED, reason)
                             notificationCenter.discard(id)
                         }
                     } finally {
@@ -400,7 +418,11 @@ class DownloadService : Service() {
             ACTION_RESUME -> {
                 if (control != null) {
                     control.resume()
-                    updateQueueStatus(id, DownloadQueueStatus.RUNNING)
+                    if (control.isHeldForNetwork()) {
+                        updateQueueStatus(id, DownloadQueueStatus.WAITING, waitingNote(NetworkWait.WIFI))
+                    } else {
+                        updateQueueStatus(id, DownloadQueueStatus.RUNNING)
+                    }
                     entry?.let {
                         notifySafely(
                             id,
@@ -530,6 +552,7 @@ class DownloadService : Service() {
         downloadFolderUri: String?,
         overrideDownloadFolder: Boolean,
         control: DownloadControl,
+        networkRetries: Int = 0,
     ) {
         val requestedFolderUri = if (overrideDownloadFolder) downloadFolderUri else downloadFolderUri ?: settings.downloadFolderUri
         val baseKey = InstagramLink.canonical(url) ?: TikTokLink.postId(url)?.let { "tiktok:$it" } ?: url
@@ -602,12 +625,17 @@ class DownloadService : Service() {
         val timer = StageTimer(SystemClock::elapsedRealtime)
         val transferStats = TransferStats(SystemClock::elapsedRealtime)
         var directory: File? = null
+        var keepPartialFiles = false
+        var wifiWatch: WifiOnlyWatch? = null
         var mediaTitle: String? = null
         var thumbnailTask: Future<Bitmap?>? = null
         try {
             control.checkpoint()
             val outputFolderUri = resolveDownloadFolder(requestedFolderUri, null)
-            if (settings.wifiOnly && !wifiAvailable()) throw WifiOnlyRequiredException()
+            if (!awaitNetwork(id, url, settings, fileName, control, START_NETWORK_WAIT_MS)) {
+                val missing = networkGate.missing(settings.wifiOnly)
+                throw if (missing == NetworkWait.WIFI) WifiOnlyRequiredException() else NetworkUnavailableException()
+            }
             if (socialRequested && chosenItems == null) throw SocialPreviewUnavailable()
             val history = getSharedPreferences("downloads", MODE_PRIVATE)
             val previous = history.getString(historyKey, null)?.let(Uri::parse)
@@ -632,8 +660,17 @@ class DownloadService : Service() {
                 )
                 return
             }
-            directory = File(cacheDir, "job-${UUID.randomUUID()}")
-            if (!directory.mkdir()) throw IOException("Could not create temporary folder")
+            // A stable folder per request keeps partial files, so a retry continues instead of starting over.
+            // The folder name carries the chosen options: parts of another format must never be continued.
+            val jobFolder = jobDirectoryName(id, historyKey)
+            cacheDir
+                .listFiles { file -> file.name.startsWith("$JOB_DIRECTORY_PREFIX$id-") && file.name != jobFolder }
+                ?.forEach(File::deleteRecursively)
+            directory = File(cacheDir, jobFolder)
+            if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Could not create temporary folder")
+            if (settings.wifiOnly) {
+                wifiWatch = WifiOnlyWatch(id, url, settings, fileName, control).also(WifiOnlyWatch::start)
+            }
             var lastUpdate = 0L
             var lastCheckpoint = 0L
 
@@ -1069,14 +1106,42 @@ class DownloadService : Service() {
                 notificationCenter.discard(id)
                 return
             }
+            if (stoppedBySystemLimit) keepPartialFiles = true
+            if (!stoppedBySystemLimit && error !is WifiOnlyRequiredException && error !is NetworkUnavailableException &&
+                NetworkRequirement.isNetworkFailure(error)
+            ) {
+                // Partial files stay for the automatic retry below or for the user's "Повторить".
+                keepPartialFiles = true
+                wifiWatch?.close()
+                if (networkRetries < MAX_NETWORK_RETRIES &&
+                    awaitNetwork(id, url, settings, fileName, control, RETRY_NETWORK_WAIT_MS, retryAttempt = networkRetries + 1)
+                ) {
+                    Log.w("SkachayDownload", "Связь прервалась, продолжаю ${provider.label}: ${diagnosticTechnicalSummary(error)}")
+                    DiagnosticsStore.finish(
+                        this,
+                        provider,
+                        job,
+                        DiagnosticStatus.FAILED,
+                        timer.finish(),
+                        "Связь прервалась. Загрузка продолжилась после восстановления сети.",
+                        transfer = transferStats.snapshot(),
+                        vpnActive = vpnActive(),
+                    )
+                    throw RetryAfterNetwork(error)
+                }
+            }
             activeUrls.remove(historyKey, control)
             controls.remove(id, control)
             val technicalDetails = diagnosticTechnicalSummary(error)
             Log.w("SkachayDownload", "Загрузка ${provider.label}, формат=${formatId ?: "авто"}: $technicalDetails")
             transferStats.snapshot().firstByteMillis?.let { timer.record(DownloadStage.FIRST_BYTE, it) }
             val friendlyError =
-                if (error is WifiOnlyRequiredException) {
-                    "Подключитесь к Wi-Fi и повторите загрузку."
+                if (stoppedBySystemLimit) {
+                    SYSTEM_LIMIT_MESSAGE
+                } else if (error is WifiOnlyRequiredException) {
+                    "Не дождались Wi-Fi. Подключитесь к Wi-Fi и нажмите «Повторить»."
+                } else if (error is NetworkUnavailableException) {
+                    "Нет подключения к интернету. Подключитесь и нажмите «Повторить»."
                 } else {
                     diagnosticError(
                         provider,
@@ -1120,8 +1185,9 @@ class DownloadService : Service() {
                 ),
             )
         } finally {
+            wifiWatch?.close()
             thumbnailTask?.cancel(true)
-            directory?.deleteRecursively()
+            if (!keepPartialFiles || control.isCancelled()) directory?.deleteRecursively()
             activeUrls.remove(historyKey, control)
         }
     }
@@ -1272,28 +1338,9 @@ class DownloadService : Service() {
         title: String? = null,
         thumbnail: Bitmap? = null,
         stage: DownloadStage? = null,
+        note: String? = null,
     ): Notification {
-        val text =
-            when (stage) {
-                DownloadStage.MERGE -> {
-                    "Объединяю видео и звук…"
-                }
-
-                DownloadStage.SAVING -> {
-                    "Сохраняю файл…"
-                }
-
-                else -> {
-                    buildList {
-                        percent?.let { add("$it%") }
-                        transfer?.averageBytesPerSecond?.takeIf { it > 0 }?.let { add(formatSpeed(it)) }
-                        if (transfer?.bytesReceived != null && transfer.totalBytes != null) {
-                            add("${formatBytes(transfer.bytesReceived)} из ${formatBytes(transfer.totalBytes)}")
-                        }
-                        transfer?.remainingMillis?.let { add("ещё ${formatDuration(it)}") }
-                    }.joinToString(" · ")
-                }
-            }
+        val text = note ?: progressText(percent, transfer, stage)
         val builder =
             Notification
                 .Builder(this, CHANNEL)
@@ -1305,13 +1352,39 @@ class DownloadService : Service() {
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .setProgress(100, percent ?: 0, percent == null)
+                .setProgress(100, percent ?: 0, percent == null && note == null)
                 .setColor(0xFF534AB7.toInt())
         builder.addAction(Notification.Action.Builder(null, "Пауза", queueActionPendingIntent(id, ACTION_PAUSE)).build())
         builder.addAction(Notification.Action.Builder(null, "Отмена", queueActionPendingIntent(id, ACTION_CANCEL)).build())
         addChoiceAction(builder, url, id, quality, fileName)
         return builder.build()
     }
+
+    private fun progressText(
+        percent: Int?,
+        transfer: TransferSnapshot?,
+        stage: DownloadStage?,
+    ): String =
+        when (stage) {
+            DownloadStage.MERGE -> {
+                "Объединяю видео и звук…"
+            }
+
+            DownloadStage.SAVING -> {
+                "Сохраняю файл…"
+            }
+
+            else -> {
+                buildList {
+                    percent?.let { add("$it%") }
+                    transfer?.averageBytesPerSecond?.takeIf { it > 0 }?.let { add(formatSpeed(it)) }
+                    if (transfer?.bytesReceived != null && transfer.totalBytes != null) {
+                        add("${formatBytes(transfer.bytesReceived)} из ${formatBytes(transfer.totalBytes)}")
+                    }
+                    transfer?.remainingMillis?.let { add("ещё ${formatDuration(it)}") }
+                }.joinToString(" · ")
+            }
+        }
 
     private fun pausedNotification(entry: DownloadQueueEntry): Notification =
         Notification
@@ -1596,16 +1669,102 @@ class DownloadService : Service() {
         }
     }
 
-    private fun vpnActive(): Boolean {
-        val manager = getSystemService(ConnectivityManager::class.java)
-        val network = manager.activeNetwork ?: return false
-        return manager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    private fun vpnActive(): Boolean = networkGate.vpnActive()
+
+    private fun jobDirectoryName(
+        id: Int,
+        requestKey: String,
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(requestKey.toByteArray(Charsets.UTF_8))
+        return JOB_DIRECTORY_PREFIX + id + "-" + digest.take(6).joinToString("") { "%02x".format(it) }
     }
 
-    private fun wifiAvailable(): Boolean {
-        val manager = getSystemService(ConnectivityManager::class.java)
-        return manager.allNetworks.any { network ->
-            manager.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    /** Waits while the connection the request needs is missing, showing why in the queue and the notification. */
+    private fun awaitNetwork(
+        id: Int,
+        url: String,
+        settings: AppSettings,
+        fileName: String?,
+        control: DownloadControl,
+        maxWaitMillis: Long,
+        retryAttempt: Int? = null,
+    ): Boolean {
+        var waited = false
+        val ready =
+            networkGate.await(settings.wifiOnly, control, maxWaitMillis) { missing ->
+                waited = true
+                showNetworkWait(id, url, settings, fileName, waitingNote(missing))
+            }
+        if (retryAttempt != null && !waited) {
+            // The connection may already be back; give the server a moment before the next attempt.
+            showNetworkWait(id, url, settings, fileName, "Связь прервалась — повтор $retryAttempt из $MAX_NETWORK_RETRIES")
+            try {
+                Thread.sleep(NETWORK_RETRY_PAUSE_MS)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+        if (ready && (waited || retryAttempt != null)) updateQueueStatus(id, DownloadQueueStatus.RUNNING)
+        return ready
+    }
+
+    private fun showNetworkWait(
+        id: Int,
+        url: String,
+        settings: AppSettings,
+        fileName: String?,
+        note: String,
+    ) {
+        updateQueueStatus(id, DownloadQueueStatus.WAITING, note)
+        val entry = runCatching { runBlocking(Dispatchers.IO) { queueDao.get(id) } }.getOrNull()
+        notifySafely(id, progressNotification(entry?.percent, url, id, settings.quality, fileName, title = entry?.title, note = note))
+    }
+
+    private fun waitingNote(missing: NetworkWait): String =
+        when (missing) {
+            NetworkWait.WIFI -> "Ждёт Wi-Fi — продолжу, когда подключитесь"
+            else -> "Нет сети — продолжу, когда связь вернётся"
+        }
+
+    /** With "Только Wi-Fi", stops the transfer while the phone is off Wi-Fi instead of switching to mobile data. */
+    private inner class WifiOnlyWatch(
+        private val id: Int,
+        private val url: String,
+        private val settings: AppSettings,
+        private val fileName: String?,
+        private val control: DownloadControl,
+    ) : AutoCloseable {
+        @Volatile private var running = true
+        private val thread = Thread(::watch, "skachay-wifi-watch-$id").apply { isDaemon = true }
+
+        fun start() = thread.start()
+
+        private fun watch() {
+            var held = false
+            while (running && !control.isCancelled()) {
+                val missing = networkGate.missing(wifiOnly = true)
+                if (missing != NetworkWait.NONE && !held) {
+                    held = true
+                    control.holdForNetwork()
+                    showNetworkWait(id, url, settings, fileName, waitingNote(missing))
+                } else if (missing == NetworkWait.NONE && held) {
+                    held = false
+                    control.releaseNetworkHold()
+                    updateQueueStatus(id, DownloadQueueStatus.RUNNING)
+                }
+                try {
+                    Thread.sleep(WIFI_WATCH_INTERVAL_MS)
+                } catch (_: InterruptedException) {
+                    return
+                }
+            }
+        }
+
+        override fun close() {
+            running = false
+            thread.interrupt()
+            control.releaseNetworkHold()
         }
     }
 
@@ -1618,10 +1777,15 @@ class DownloadService : Service() {
         super.onDestroy()
     }
 
+    /**
+     * Android 15+ gives a dataSync service about six hours a day. The service must stop within seconds, so the jobs
+     * are interrupted, but their partial files stay and «Повторить» continues from them.
+     */
     override fun onTimeout(
         startId: Int,
         fgsType: Int,
     ) {
+        stoppedBySystemLimit = true
         scheduler.shutdownNow()
         executor.shutdownNow()
         stopSelf(startId)
@@ -1658,6 +1822,14 @@ class DownloadService : Service() {
         private const val GROUP_SUMMARY_ID = Int.MAX_VALUE
         private const val GROUP_KEY = "ru.skachay.app.DOWNLOADS"
         private const val SHARE_REQUEST_OFFSET = 10_000
+        internal const val JOB_DIRECTORY_PREFIX = "job-"
+        private const val START_NETWORK_WAIT_MS = 30 * 60 * 1000L
+        private const val RETRY_NETWORK_WAIT_MS = 15 * 60 * 1000L
+        private const val MAX_NETWORK_RETRIES = 8
+        private const val NETWORK_RETRY_PAUSE_MS = 2_000L
+        private const val WIFI_WATCH_INTERVAL_MS = 2_000L
+        private const val SYSTEM_LIMIT_MESSAGE =
+            "Android остановил долгую фоновую загрузку. Нажмите «Повторить», чтобы продолжить."
     }
 }
 
@@ -1666,9 +1838,12 @@ private class DownloadNotificationCenter(
     private val manager: NotificationManager,
     private val summary: (Int, Int, Long) -> Notification,
     private val summaryId: Int,
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
 ) {
     private val state = DownloadNotificationState<Notification>()
     private val speeds = mutableMapOf<Int, Long>()
+    private var lastSummaryAt = Long.MIN_VALUE / 2
+    private var lastSummaryCount = -1
 
     @Synchronized
     fun start(
@@ -1677,6 +1852,8 @@ private class DownloadNotificationCenter(
     ): Boolean {
         val snapshot = state.startIfAbsent(id, notification) ?: return false
         speeds[id] = 0
+        // A retry replaces the result of the previous attempt.
+        cancelSafely(DownloadNotificationId.finalFor(id))
         render(snapshot)
         return true
     }
@@ -1687,9 +1864,15 @@ private class DownloadNotificationCenter(
         notification: Notification,
         speedBytesPerSecond: Long? = null,
     ) {
+        val ongoing = notification.flags and Notification.FLAG_ONGOING_EVENT != 0
         if (!state.contains(id)) {
-            notifySafely(id, notification)
-        } else if (notification.flags and Notification.FLAG_ONGOING_EVENT != 0) {
+            if (ongoing) {
+                notifySafely(id, notification)
+            } else {
+                cancelSafely(id)
+                postFinal(id, notification)
+            }
+        } else if (ongoing) {
             if (speedBytesPerSecond != null) speeds[id] = speedBytesPerSecond
             render(state.update(id, notification))
         } else {
@@ -1702,41 +1885,68 @@ private class DownloadNotificationCenter(
     fun discard(id: Int) {
         speeds.remove(id)
         render(state.discard(id))
+        cancelSafely(id)
+        cancelSafely(DownloadNotificationId.finalFor(id))
+    }
+
+    private fun render(snapshot: DownloadNotificationSnapshot<Notification>) {
+        snapshot.released?.let { id ->
+            when {
+                // The app posted this row itself, so cancelling it is ordered after its earlier updates.
+                !snapshot.foregroundReleased -> cancelSafely(id)
+
+                // The system posts the foreground row; let it withdraw the row after any post it still has queued.
+                snapshot.foregroundId == null -> service.stopForeground(Service.STOP_FOREGROUND_REMOVE)
+
+                // Otherwise startForeground() below moves the service to another row and the system removes this one.
+                else -> Unit
+            }
+        }
+        snapshot.completed?.let { (id, notification) -> postFinal(id, notification) }
+        val changed = snapshot.changed
+        snapshot.foregroundId?.let { id ->
+            if (changed == null || changed == id) {
+                snapshot.active[id]?.let { notification ->
+                    try {
+                        service.startForeground(id, notification)
+                    } catch (_: SecurityException) {
+                        notifySafely(id, notification)
+                    }
+                }
+            }
+        }
+        snapshot.active.forEach { (id, notification) ->
+            if (id != snapshot.foregroundId && (changed == null || changed == id)) notifySafely(id, notification)
+        }
+        renderSummary(snapshot)
+    }
+
+    private fun renderSummary(snapshot: DownloadNotificationSnapshot<Notification>) {
         try {
-            manager.cancel(id)
+            if (!snapshot.showSummary) {
+                if (lastSummaryCount != snapshot.active.size) manager.cancel(summaryId)
+                lastSummaryCount = snapshot.active.size
+                return
+            }
+            val now = clock()
+            // Android drops updates from apps that post too often; speed in the summary only needs a slow refresh.
+            if (snapshot.active.size == lastSummaryCount && now - lastSummaryAt < SUMMARY_INTERVAL_MS) return
+            lastSummaryAt = now
+            lastSummaryCount = snapshot.active.size
+            val totalSpeed = snapshot.active.keys.sumOf { speeds[it] ?: 0L }
+            manager.notify(summaryId, summary(snapshot.active.size, snapshot.totalCount, totalSpeed))
         } catch (_: SecurityException) {
             // Android can hide notifications if the user declined permission.
         }
     }
 
-    private fun render(snapshot: DownloadNotificationSnapshot<Notification>) {
-        if (snapshot.detachForeground) service.stopForeground(Service.STOP_FOREGROUND_DETACH)
-        snapshot.completed?.let { (id, notification) ->
-            if (notification.channelId == DownloadService.COMPLETED_CHANNEL) manager.cancel(id)
-            notifySafely(id, notification)
-        }
-        snapshot.foregroundId?.let { id ->
-            snapshot.active[id]?.let { notification ->
-                try {
-                    service.startForeground(id, notification)
-                } catch (_: SecurityException) {
-                    notifySafely(id, notification)
-                }
-            }
-        }
-        snapshot.active.forEach { (id, notification) ->
-            if (id != snapshot.foregroundId) notifySafely(id, notification)
-        }
-        try {
-            if (snapshot.showSummary) {
-                val totalSpeed = snapshot.active.keys.sumOf { speeds[it] ?: 0L }
-                manager.notify(summaryId, summary(snapshot.active.size, snapshot.totalCount, totalSpeed))
-            } else {
-                manager.cancel(summaryId)
-            }
-        } catch (_: SecurityException) {
-            // Android can hide notifications if the user declined permission.
-        }
+    private fun postFinal(
+        id: Int,
+        notification: Notification,
+    ) {
+        val finalId = DownloadNotificationId.finalFor(id)
+        if (notification.channelId == DownloadService.COMPLETED_CHANNEL) cancelSafely(finalId)
+        notifySafely(finalId, notification)
     }
 
     private fun notifySafely(
@@ -1748,5 +1958,17 @@ private class DownloadNotificationCenter(
         } catch (_: SecurityException) {
             // Android can hide notifications if the user declined permission.
         }
+    }
+
+    private fun cancelSafely(id: Int) {
+        try {
+            manager.cancel(id)
+        } catch (_: SecurityException) {
+            // Android can hide notifications if the user declined permission.
+        }
+    }
+
+    private companion object {
+        const val SUMMARY_INTERVAL_MS = 1_000L
     }
 }

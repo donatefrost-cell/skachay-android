@@ -82,6 +82,10 @@ internal fun diagnosticError(
     if (provider == DownloadProvider.YOUTUBE && messages.contains("confirm you") && messages.contains("not a bot")) {
         return "YouTube запросил проверку доступа. Откройте ролик в YouTube или попробуйте другую сеть."
     }
+    if (isStorageFailure(messages)) return "На телефоне не хватает места. Освободите место и повторите загрузку."
+    if (isLocalEngineFailure(messages)) {
+        return "Не запустился встроенный движок скачивания. Перезапустите приложение, а если не поможет — переустановите его."
+    }
     if (causes.any {
             it is UnknownHostException || it is SocketTimeoutException || it is SocketException ||
                 it is ConnectException || it is SSLException
@@ -159,6 +163,18 @@ internal fun diagnosticError(
         }
     }
 }
+
+private fun isStorageFailure(messages: String): Boolean =
+    messages.contains("not enough free storage") ||
+        messages.contains("no space left on device") ||
+        messages.contains("enospc")
+
+/** Failures of the bundled Python/FFmpeg runtime itself, before any request reaches the media service. */
+private fun isLocalEngineFailure(messages: String): Boolean =
+    messages.contains("cannot link executable") ||
+        messages.contains("error while loading shared libraries") ||
+        messages.contains("exec format error") ||
+        Regex("""\bis for em_[a-z0-9_]+ \(\d+\) instead of em_""").containsMatchIn(messages)
 
 internal fun diagnosticTechnicalSummary(error: Throwable): String {
     val summary =

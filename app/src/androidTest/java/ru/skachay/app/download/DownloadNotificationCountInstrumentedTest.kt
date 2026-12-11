@@ -61,7 +61,7 @@ class DownloadNotificationCountInstrumentedTest {
         val main = instrumentation.startActivitySync(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         val manager = context.getSystemService(NotificationManager::class.java)
         val urls = listOf("https://youtu.be/notification-count-one", "https://youtu.be/notification-count-two")
-        val ids = urls.map(::notificationId)
+        val ids = urls.map(::notificationId).map(DownloadNotificationId::finalFor)
         val settings = runBlocking { SettingsRepository.forContext(context).settings.first() }
         val quality = settings.qualityFor(DownloadPlatform.YOUTUBE)
         val historyKeys =
@@ -91,7 +91,12 @@ class DownloadNotificationCountInstrumentedTest {
                 manager.getNotificationChannel(DownloadService.COMPLETED_CHANNEL).importance,
             )
             val matching = manager.activeNotifications.filter { it.id in ids }
-            assertEquals("Each request must keep one notification under its stable ID", ids.toSet(), matching.map { it.id }.toSet())
+            assertEquals("Each request must keep one final notification under its stable ID", ids.toSet(), matching.map { it.id }.toSet())
+            val progressIds = urls.map(::notificationId)
+            assertTrue(
+                "Finished requests must not leave progress rows behind",
+                manager.activeNotifications.none { it.id in progressIds },
+            )
             assertEquals("A request must not create multiple notification rows", ids.size, matching.size)
             val summaries =
                 manager.activeNotifications.count {

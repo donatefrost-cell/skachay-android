@@ -57,7 +57,7 @@ jobs:
       - name: Установить Android SDK
         run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'cmake;3.22.1' 'ndk;28.2.13676358'
       - name: Проверить и собрать
-        run: ./gradlew --no-daemon --write-locks --stacktrace testDebugUnitTest lintDebug ktlintCheck assembleDebug assembleRelease validateDebugScreenshotTest
+        run: ./gradlew --no-daemon --stacktrace testDebugUnitTest lintDebug ktlintCheck assembleDebug assembleRelease validateDebugScreenshotTest
       - name: Включить аппаратное ускорение Android-эмулятора
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -72,7 +72,7 @@ jobs:
           emulator-boot-timeout: 600
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
-          script: ./gradlew --no-daemon --write-locks connectedDebugAndroidTest -PtestX86=true -Pandroid.testInstrumentationRunnerArguments.class=ru.skachay.app.queue.DownloadQueueDatabaseTest,ru.skachay.app.download.DownloadNotificationCountInstrumentedTest,ru.skachay.app.DownloadQueueScrollStabilityTest,ru.skachay.app.download.DownloadRuntimeInstrumentedTest
+          script: ./gradlew --no-daemon connectedDebugAndroidTest -PtestX86=true -Pandroid.testInstrumentationRunnerArguments.class=ru.skachay.app.queue.DownloadQueueDatabaseTest,ru.skachay.app.download.DownloadNotificationCountInstrumentedTest,ru.skachay.app.DownloadQueueScrollStabilityTest,ru.skachay.app.download.DownloadRuntimeInstrumentedTest,ru.skachay.app.ScreenStateSurvivesRecreationTest,ru.skachay.app.download.EngineFileInstrumentedTest
       - name: Проверить зависимости на известные уязвимости
         uses: google/osv-scanner-action/osv-scanner-action@0e457b42d0120153c352875e9b758b1e5c58c7e5 # v2.7.1
         with:
@@ -139,6 +139,15 @@ jobs:
           java-version: '21'
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - name: Проверить описание выпуска
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes="docs/release-notes/$GITHUB_REF_NAME.md"
+          if [ ! -s "$notes" ] || ! grep -q '^## Что нового' "$notes"; then
+            echo "Нет описания выпуска: добавьте $notes с разделом «## Что нового»" >&2
+            exit 1
+          fi
       - name: Установить Android SDK
         run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'cmake;3.22.1' 'ndk;28.2.13676358'
       - name: Подготовить ключ подписи
@@ -166,75 +175,39 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          ./gradlew --no-daemon "-PreleaseVersion=$version" testDebugUnitTest lintDebug ktlintCheck assembleRelease
-          apk=app/build/outputs/apk/release/app-release.apk
+          ./gradlew --no-daemon "-PreleaseVersion=$version" -PabiSplits=true testDebugUnitTest lintDebug ktlintCheck assembleRelease
+          out=app/build/outputs/apk/release
+          # Versions up to 0.3.19 update only from app-release.apk, so the universal APK keeps that name.
+          mv "$out/app-universal-release.apk" "$out/app-release.apk"
           tools="$ANDROID_HOME/build-tools/36.0.0"
           signer="$tools/apksigner"
-          manifest="$("$tools/aapt" dump badging "$apk")"
-          grep -F "package: name='ru.skachay.app'" <<< "$manifest" | grep -F "versionName='$version'"
           expected_signer='Signer #1 certificate SHA-256 digest: 4701b63dfa20ecbab33d0447f1ea21acf2ed4c0e7ffd500686f31bba159f03eb'
-          modern="$("$signer" verify --verbose --print-certs "$apk")"
-          legacy="$("$signer" verify --min-sdk-version 23 --max-sdk-version 23 --verbose --print-certs "$apk")"
-          printf '%s\n%s\n' "$modern" "$legacy"
-          grep -Fxq 'Verified using v1 scheme (JAR signing): true' <<< "$legacy"
-          grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$modern"
-          grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$modern"
-          for result in "$modern" "$legacy"; do
-            grep -Fxq 'Number of signers: 1' <<< "$result"
-            grep -Fxq "$expected_signer" <<< "$result"
+          for apk in "$out/app-release.apk" "$out/app-arm64-v8a-release.apk" "$out/app-armeabi-v7a-release.apk"; do
+            manifest="$("$tools/aapt" dump badging "$apk")"
+            grep -F "package: name='ru.skachay.app'" <<< "$manifest" | grep -F "versionName='$version'"
+            modern="$("$signer" verify --verbose --print-certs "$apk")"
+            legacy="$("$signer" verify --min-sdk-version 23 --max-sdk-version 23 --verbose --print-certs "$apk")"
+            printf '%s\n%s\n%s\n' "$apk" "$modern" "$legacy"
+            grep -Fxq 'Verified using v1 scheme (JAR signing): true' <<< "$legacy"
+            grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$modern"
+            grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$modern"
+            for result in "$modern" "$legacy"; do
+              grep -Fxq 'Number of signers: 1' <<< "$result"
+              grep -Fxq "$expected_signer" <<< "$result"
+            done
           done
+          ls -l "$out"/*.apk
       - name: Создать выпуск с APK
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
-          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          ## Что нового
-
-          - Для совместимости установщиков в APK добавлены подписи v1 и v3. Сборка проверяет совпадение сертификата с предыдущими выпусками.
-
-          - Векторный значок приложения и тематический значок Android без растровой AI-картинки.
-          - Отдельный белый значок уведомлений «Скачай».
-          - Очередь Room с паузой, продолжением, отменой и повтором; после перезапуска доступен повтор с начала.
-          - Сохранение в выбранную папку, настраиваемый шаблон имени, фильтры, поиск и пакетная отправка из недавних.
-          - Выбор качества показывает доступные разрешения без повторов, оценки размера и приоритет совместимого MP4/H.264; битрейт, точные форматы, субтитры и параметры файла находятся в настройках для опытных.
-          - Прокрутка очереди остаётся на месте, пока обновляется прогресс загрузки.
-          - Чистые ссылки YouTube на плейлисты скачивают весь список после подтверждения; ссылка на отдельное видео с `list=` скачивает только это видео.
-          - В диагностике добавлены скорость, объём, оставшееся время, этапы загрузки и состояние VPN.
-          - Первый запуск, быстрый ярлык, Quick Settings tile, пакетная вставка ссылок и поиск в недавних.
-          - Уведомления показывают название видео, группируют загрузки и дают открыть или отправить готовый файл.
-          - Карточки настроек и выбор качества адаптируются к крупному шрифту без обрезанных подписей.
-          - Проверки ссылок и адресов усилены; соединения yt-dlp проходят через allowlist-прокси, а транзитивные JSON/архивные библиотеки обновлены.
-          - В расширенном режиме можно ограничить битрейт исходного видео YouTube без перекодирования.
-          - Прокси YouTube разрешает официальные GitHub-хосты, откуда yt-dlp получает EJS для JavaScript-проверок роликов.
-          - Исправлена проверка свободного места на Android и запуск FFmpeg при объединении видео со звуком.
-          - Исправлены падение при подготовке имени файла на Android и завышение показанного объёма загрузки.
-          - После повторных обрывов прямой загрузки приложение не перезапускает автоматически полную передачу файла.
-          - В APK обновлён yt-dlp. Если прямой поток YouTube недоступен, приложение пробует скачать сегменты в выбранном разрешении.
-          - Прямые загрузки записывают части сразу в один файл, экономя время и место.
-          - У скачанных видео есть обложка или кадр из файла и всплывающее уведомление о завершении.
-          - «Скачать» видно сразу под списком файлов Instagram и TikTok. Перед завершением видно сообщение о сохранении файла.
-          - При отказе TikTok в доступе к прямой ссылке приложение обновляет ссылку и пробует запасной способ скачивания.
-          - После сохранения появляется короткое «Готово». Свёрнутое уведомление использует квадратную миниатюру.
-          - Исправлено скачивание YouTube: при отказе прямого потока приложение заново получает ссылку и повторяет загрузку через yt-dlp с выбранным форматом.
-          - Добавлены понятные причины ошибок и технические сведения для диагностики; карточка выбранного формата отделена от списка качества.
-
-          ## Как установить
-
-          1. Скачайте файл **app-release.apk** на телефон с Android 8 или новее.
-          2. Откройте файл. Если телефон попросит разрешить установку из браузера или проводника, включите разрешение и вернитесь к файлу.
-          3. Откройте «Скачай» и выберите режим «Просто».
-          4. В YouTube, Instagram или TikTok нажмите «Поделиться» и выберите «Скачай». Результат появится в уведомлении и галерее.
-
-          Сведения о проверенных возможностях и ограничениях находятся в [описании проекта](https://github.com/donatefrost-cell/skachay-android).
-
-          Уведомление «Готово / Нажмите, чтобы открыть» от браузера, загрузчика или установщика Android принадлежит самой системе и сохраняет её значок. Новая иконка видна у установленного приложения и в уведомлениях, которые создаёт «Скачай».
-
-          Сравнение скорости двух способов загрузки YouTube на физическом телефоне ещё не выполнено; чисел ускорения для этого выпуска нет.
-
-          Очередь хранится локально; загрузки можно ставить на паузу, продолжать, отменять и повторять. После принудительного закрытия повтор начинает передачу заново.
-          NOTES
-          gh release create "$GITHUB_REF_NAME" app/build/outputs/apk/release/app-release.apk \
+          # Each release has its own «Что нового» in docs/release-notes/<tag>.md; the install steps are shared.
+          { cat "docs/release-notes/$GITHUB_REF_NAME.md"; printf '\n'; cat docs/release-notes/install.md; } > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$GITHUB_REF_NAME" \
+            app/build/outputs/apk/release/app-release.apk \
+            app/build/outputs/apk/release/app-arm64-v8a-release.apk \
+            app/build/outputs/apk/release/app-armeabi-v7a-release.apk \
             --title "Скачай $version" \
             --notes-file "$RUNNER_TEMP/release-notes.md"

@@ -28,6 +28,27 @@ class DownloadControlTest {
     }
 
     @Test
+    fun networkHoldWaitsForTheNetworkAndKeepsTheUsersPauseSeparate() {
+        val control = DownloadControl()
+        control.holdForNetwork()
+        val passedCheckpoint = CountDownLatch(1)
+        val thread =
+            Thread {
+                control.checkpoint()
+                passedCheckpoint.countDown()
+            }.apply { start() }
+
+        assertFalse(control.isPaused())
+        assertFalse(passedCheckpoint.await(100, TimeUnit.MILLISECONDS))
+        control.pause()
+        control.releaseNetworkHold()
+        assertFalse("A pause the user chose must survive the network coming back", passedCheckpoint.await(100, TimeUnit.MILLISECONDS))
+        control.resume()
+        assertTrue(passedCheckpoint.await(1, TimeUnit.SECONDS))
+        thread.join(1_000)
+    }
+
+    @Test
     fun cancellingWakesAPausedTransferAndFailsItsCheckpoint() {
         val control = DownloadControl()
         control.pause()

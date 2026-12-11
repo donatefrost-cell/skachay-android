@@ -21,20 +21,39 @@ class RecipeFetcherTest {
     }
 
     @Test
+    fun recipesComeFromAReleaseTagAndNeverFromTheMainBranch() {
+        assertEquals(
+            "https://raw.githubusercontent.com/donatefrost-cell/skachay-android/v0.3.20/recipe-defaults/recipes.json",
+            RecipeFetcher.urlForRelease("v0.3.20"),
+        )
+        assertNull(RecipeFetcher.urlForRelease("main"))
+        assertNull(RecipeFetcher.urlForRelease("v0.3.20/../../main"))
+        assertFalse(
+            RecipeFetcher.isAllowedEndpoint(
+                "https://raw.githubusercontent.com/donatefrost-cell/skachay-android/main/recipe-defaults/recipes.json",
+            ),
+        )
+    }
+
+    @Test
     fun remoteEndpointIsPinnedToTheOfficialHttpsRecipeFile() {
-        assertTrue(RecipeFetcher.isAllowedEndpoint(RecipeFetcher.RAW_URL))
-        assertFalse(RecipeFetcher.isAllowedEndpoint(RecipeFetcher.RAW_URL.replace("https://", "http://")))
+        assertTrue(RecipeFetcher.isAllowedEndpoint(RAW_URL))
+        assertFalse(RecipeFetcher.isAllowedEndpoint(RAW_URL.replace("https://", "http://")))
         assertFalse(
             RecipeFetcher.isAllowedEndpoint(
-                RecipeFetcher.RAW_URL.replace("raw.githubusercontent.com", "raw.githubusercontent.com.evil.example"),
+                RAW_URL.replace("raw.githubusercontent.com", "raw.githubusercontent.com.evil.example"),
             ),
         )
         assertFalse(
             RecipeFetcher.isAllowedEndpoint(
-                "https://user@raw.githubusercontent.com/donatefrost-cell/skachay-android/main/recipe-defaults/recipes.json",
+                "https://user@raw.githubusercontent.com/donatefrost-cell/skachay-android/v0.3.20/recipe-defaults/recipes.json",
             ),
         )
-        assertFalse(RecipeFetcher.isAllowedEndpoint(RecipeFetcher.RAW_URL + "?redirect=https://example.com"))
-        assertFalse(RecipeFetcher.isAllowedEndpoint(RecipeFetcher.RAW_URL.replace("recipe-defaults/recipes.json", "evil.json")))
+        assertFalse(RecipeFetcher.isAllowedEndpoint(RAW_URL + "?redirect=https://example.com"))
+        assertFalse(RecipeFetcher.isAllowedEndpoint(RAW_URL.replace("recipe-defaults/recipes.json", "evil.json")))
+    }
+
+    private companion object {
+        val RAW_URL = RecipeFetcher.urlForRelease("v0.3.20")!!
     }
 }
