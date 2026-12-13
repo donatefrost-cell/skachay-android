@@ -26,6 +26,9 @@ object RecipeCodec {
                 revision = revision.toInt(),
                 instagram =
                     InstagramRecipe(
+                        // Optional, so recipe files from older releases still parse.
+                        polarisEnabled = if (ig.has("polaris_enabled")) ig.bool("polaris_enabled") else true,
+                        desktopAgent = if (ig.has("desktop_agent")) ig.agent("desktop_agent") else InstagramRecipe().desktopAgent,
                         embedEnabled = ig.bool("embed_enabled"),
                         pageEnabled = ig.bool("page_enabled"),
                         ytDlpEnabled = ig.bool("ytdlp_enabled"),

@@ -13,6 +13,23 @@ class PreviewParserTest {
     @get:Rule val temporary = TemporaryFolder()
 
     @Test
+    fun verticalVideosAreNamedAfterTheirShortSide() {
+        val raw = temporary.newFile()
+        raw.writeText(
+            """{"title":"Short","formats":[
+                {"format_id":"136","ext":"mp4","vcodec":"avc1","width":720,"height":1280},
+                {"format_id":"137","ext":"mp4","vcodec":"avc1","width":1920,"height":1080},
+                {"format_id":"18","ext":"mp4","vcodec":"avc1","acodec":"mp4a","height":360}
+              ]}""",
+        )
+        val preview = PreviewParser.parseExtraction(raw)
+        assertEquals(listOf(720, 1080, 360), preview.formats.map { it.height })
+        val compact = StringWriter()
+        PreviewParser.writeCache(preview, compact)
+        assertEquals(preview, PreviewParser.parse(compact.toString()))
+    }
+
+    @Test
     fun compactsLargeExtractorMetadataWithoutDroppingFormatOrSubtitleLanguages() {
         val raw = temporary.newFile()
         raw.bufferedWriter().use { writer ->

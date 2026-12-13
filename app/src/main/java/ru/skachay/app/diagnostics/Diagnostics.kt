@@ -80,7 +80,33 @@ internal fun diagnosticError(
     val causes = throwableDetails(error)
     val messages = causes.mapNotNull { it.message }.joinToString("\n").lowercase(Locale.ROOT)
     if (provider == DownloadProvider.YOUTUBE && messages.contains("confirm you") && messages.contains("not a bot")) {
-        return "YouTube запросил проверку доступа. Откройте ролик в YouTube или попробуйте другую сеть."
+        return "YouTube попросил подтвердить, что вы не робот. Так бывает с VPN и общими сетями: " +
+            "смените сервер VPN или выключите его и повторите через пару минут."
+    }
+    // The platform's own refusals: retrying the same way will not help, so the message says what will.
+    if (provider == DownloadProvider.INSTAGRAM) {
+        when {
+            messages.contains("only available for registered users who follow") -> {
+                return "Это закрытый аккаунт Instagram: публикацию видят только подписчики."
+            }
+
+            messages.contains("empty media response") || messages.contains("login required") ||
+                messages.contains("redirected to the login page") || messages.contains("rate-limit") -> {
+                return "Instagram не показывает эту публикацию без входа в аккаунт: она закрыта, удалена " +
+                    "или с ограничением по возрасту. Если включён VPN, смените сервер и повторите."
+            }
+        }
+    }
+    if (provider == DownloadProvider.TIKTOK) {
+        when {
+            messages.contains("ip address is blocked") -> {
+                return "TikTok не показывает эту публикацию в вашей стране. Включите VPN другой страны и повторите."
+            }
+
+            messages.contains("unsupported url") -> {
+                return "Ссылка TikTok не ведёт на публикацию, возможно, она устарела. Скопируйте ссылку заново через «Поделиться»."
+            }
+        }
     }
     if (isStorageFailure(messages)) return "На телефоне не хватает места. Освободите место и повторите загрузку."
     if (isLocalEngineFailure(messages)) {

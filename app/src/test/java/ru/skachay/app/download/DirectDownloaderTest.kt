@@ -51,6 +51,46 @@ class DirectDownloaderTest {
     }
 
     @Test
+    fun rangesWorkWhenTheServerSendsNoValidator() {
+        // Instagram's CDN answers ranges with 206 but without ETag or Last-Modified.
+        val content = ByteArray(256 * 1024) { (it % 251).toByte() }
+        val rangeRequests = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val executor = Executors.newCachedThreadPool()
+        server.executor = executor
+        server.createContext("/file") { exchange ->
+            val bounds = Regex("bytes=(\\d+)-(\\d+)").matchEntire(exchange.requestHeaders.getFirst("Range").orEmpty())
+            if (bounds == null) {
+                exchange.sendResponseHeaders(200, content.size.toLong())
+                exchange.responseBody.use { it.write(content) }
+            } else {
+                rangeRequests.incrementAndGet()
+                val start = bounds.groupValues[1].toInt()
+                val end = bounds.groupValues[2].toInt()
+                exchange.responseHeaders.add("Content-Range", "bytes $start-$end/${content.size}")
+                exchange.sendResponseHeaders(206, (end - start + 1).toLong())
+                exchange.responseBody.use { it.write(content, start, end - start + 1) }
+            }
+        }
+        server.start()
+        try {
+            val output = File(temp.root, "no-validator.bin")
+            DirectDownloader(OkHttpClient(), retryDelay = { }).download(
+                "http://127.0.0.1:${server.address.port}/file",
+                output,
+                connections = 4,
+                retries = 0,
+            )
+            assertArrayEquals(content, output.readBytes())
+            assertTrue(rangeRequests.get() > 1)
+            assertEquals(listOf("no-validator.bin"), temp.root.list()!!.sorted())
+        } finally {
+            server.stop(0)
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
     fun brokenRangeDoesNotStartAnEntireSecondDownload() {
         val content = ByteArray(2048) { (it % 251).toByte() }
         val wholeRequests = AtomicInteger()

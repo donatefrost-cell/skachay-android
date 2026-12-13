@@ -203,6 +203,7 @@ internal object PreviewParser {
         var video: String? = null
         var audio: String? = null
         var height: Int? = null
+        var width: Int? = null
         var fps: Int? = null
         var bitrate: Int? = null
         var videoBitrate: Int? = null
@@ -236,6 +237,10 @@ internal object PreviewParser {
 
                 "height" -> {
                     height = reader.positiveInt(8640)
+                }
+
+                "width" -> {
+                    width = reader.positiveInt(8640)
                 }
 
                 "fps" -> {
@@ -308,7 +313,9 @@ internal object PreviewParser {
             extension,
             video,
             audio,
-            height,
+            // Quality is named after the short side, as YouTube does: a 720×1280 Short is 720p, not 1280p.
+            // Without this a vertical video was treated as twice its quality and downloaded in 360p.
+            if (width != null && height != null) minOf(width, height) else height,
             fps,
             bitrate,
             size ?: approximateSize,

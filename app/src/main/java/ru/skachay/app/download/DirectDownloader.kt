@@ -303,13 +303,13 @@ class DirectDownloader(
  * while the server reports the same size and validator.
  */
 private class RangeJournal private constructor(
-    private val file: File,
+    private val file: File?,
     val connections: Int,
     val completed: Set<Int>,
 ) {
     @Synchronized
     fun markDone(index: Int) {
-        file.appendText("$index\n")
+        file?.appendText("$index\n")
     }
 
     companion object {
@@ -320,7 +320,14 @@ private class RangeJournal private constructor(
             info: DirectDownloaderProbe,
             connections: Int,
         ): RangeJournal {
-            file.writeText("$VERSION ${info.size} $connections ${encode(requireNotNull(info.validator))}\n")
+            // Many CDNs (Instagram among them) send no ETag or Last-Modified. Ranges still work, but without a
+            // validator a later attempt cannot prove the parts belong to the same file, so nothing is written down.
+            val validator = info.validator
+            if (validator == null) {
+                file.delete()
+                return RangeJournal(null, connections, emptySet())
+            }
+            file.writeText("$VERSION ${info.size} $connections ${encode(validator)}\n")
             return RangeJournal(file, connections, emptySet())
         }
 
