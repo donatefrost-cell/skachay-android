@@ -16,7 +16,9 @@ internal object YouTubeFormatSelector {
         quality: Quality,
         videoBitrateLimit: VideoBitrateLimit = VideoBitrateLimit.ANY,
     ): YouTubeStreams? {
-        val video = preferredVideo(preview, quality, videoBitrateLimit)?.takeIf { it.directUrl != null } ?: return null
+        // Only streams that can be fetched directly count: the best one is often HLS-only, and picking it here
+        // used to send the whole download back to a second, slow yt-dlp extraction.
+        val video = preferredVideo(preview, quality, videoBitrateLimit, requireDirectUrl = true) ?: return null
         if (video.hasAudio) return YouTubeStreams(video, null)
         val audio = bestM4a(preview, requireDirectUrl = true) ?: return null
         return YouTubeStreams(video, audio)
@@ -26,11 +28,13 @@ internal object YouTubeFormatSelector {
         preview: VideoPreview,
         quality: Quality,
         videoBitrateLimit: VideoBitrateLimit = VideoBitrateLimit.ANY,
+        requireDirectUrl: Boolean = false,
     ): AvailableFormat? {
         val maxHeight = quality.maximumHeight ?: Int.MAX_VALUE
         return preview.formats
             .asSequence()
             .filter { it.hasVideo && it.height != null && it.height <= maxHeight }
+            .filter { !requireDirectUrl || it.directUrl != null }
             .filter { it.videoCodec?.startsWith("avc1", ignoreCase = true) == true }
             .filter { format -> videoBitrateLimit.maxKbps?.let { cap -> format.videoBitrate?.let { it <= cap } == true } ?: true }
             .maxWithOrNull(
@@ -59,7 +63,13 @@ internal object YouTubeFormatSelector {
         videoOnly: Boolean,
         videoBitrateLimit: VideoBitrateLimit = VideoBitrateLimit.ANY,
     ): Long? {
-        val video = selected?.takeIf { it.hasVideo } ?: if (selected == null) preferredVideo(preview, quality, videoBitrateLimit) else null
+        val video =
+            selected?.takeIf { it.hasVideo } ?: if (selected == null) {
+                preferredVideo(preview, quality, videoBitrateLimit, requireDirectUrl = true)
+                    ?: preferredVideo(preview, quality, videoBitrateLimit)
+            } else {
+                null
+            }
         if (selected == null && video == null) return null
         val audio =
             selected?.takeIf { it.hasAudio } ?: if (video != null && !video.hasAudio && (selected == null || !videoOnly)) {

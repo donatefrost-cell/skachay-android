@@ -1,6 +1,7 @@
 package ru.skachay.app.download
 
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import ru.skachay.app.network.UrlNetworkPolicy
@@ -8,6 +9,104 @@ import ru.skachay.app.recipes.InstagramRecipe
 import ru.skachay.app.recipes.RecipeRegistry
 
 object InstagramParser {
+    /**
+     * Reads a logged-out post page that was requested like a desktop browser. Instagram embeds the post in a `data-sjs`
+     * script as `xig_polaris_media.if_not_gated_logged_out` (the same data yt-dlp reads): video versions, image
+     * candidates and carousel children. Returns all items of the post, or nothing if any of them is unusable.
+     */
+    fun parsePolaris(
+        html: String,
+        requireVideo: Boolean = false,
+    ): List<ResolvedMedia> {
+        for (script in sjsScripts(html)) {
+            if (!script.contains(POLARIS_KEY)) continue
+            val root =
+                try {
+                    JSONObject(script)
+                } catch (_: JSONException) {
+                    continue
+                }
+            val product = findPolaris(root, depth = 0) ?: continue
+            val items = polarisItems(product)
+            if (items.isEmpty()) continue
+            return if (requireVideo && items.none { it.type == ResolvedMedia.Kind.VIDEO }) emptyList() else items
+        }
+        return emptyList()
+    }
+
+    private fun sjsScripts(html: String): Sequence<String> =
+        sequence {
+            var from = 0
+            while (true) {
+                val marker = html.indexOf(SJS_MARKER, from)
+                if (marker < 0) return@sequence
+                val tagEnd = html.indexOf('>', marker)
+                if (tagEnd < 0) return@sequence
+                val end = html.indexOf("</script>", tagEnd)
+                if (end < 0) return@sequence
+                if (end - tagEnd <= MAX_SCRIPT_CHARS) yield(html.substring(tagEnd + 1, end))
+                from = end
+            }
+        }
+
+    private fun findPolaris(
+        value: Any?,
+        depth: Int,
+    ): JSONObject? {
+        if (depth > MAX_JSON_DEPTH) return null
+        when (value) {
+            is JSONObject -> {
+                value.optJSONObject(POLARIS_KEY)?.optJSONObject("if_not_gated_logged_out")?.let { return it }
+                for (key in value.keys()) findPolaris(value.opt(key), depth + 1)?.let { return it }
+            }
+
+            is JSONArray -> {
+                for (index in 0 until value.length()) findPolaris(value.opt(index), depth + 1)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun polarisItems(product: JSONObject): List<ResolvedMedia> {
+        val carousel = product.optJSONArray("carousel_media")
+        val nodes =
+            if (carousel != null && carousel.length() > 0) {
+                (0 until minOf(carousel.length(), MAX_CAROUSEL_ITEMS)).map { carousel.optJSONObject(it) ?: return emptyList() }
+            } else {
+                listOf(product)
+            }
+        return nodes.map { polarisItem(it) ?: return emptyList() }
+    }
+
+    private fun polarisItem(node: JSONObject): ResolvedMedia? {
+        val videos = node.optJSONArray("video_versions")
+        if (videos != null && videos.length() > 0) {
+            // Instagram lists the best version first; prefer a larger one when sizes are given.
+            val best = largest(videos) ?: return null
+            return media(best.optString("url"), ResolvedMedia.Kind.VIDEO)
+        }
+        // A video whose versions are missing must not turn into its cover picture.
+        if (node.optInt("media_type") == VIDEO_MEDIA_TYPE) return null
+        val candidates = node.optJSONObject("image_versions2")?.optJSONArray("candidates") ?: return null
+        val best = largest(candidates) ?: return null
+        return media(best.optString("url"), ResolvedMedia.Kind.IMAGE)
+    }
+
+    private fun largest(versions: JSONArray): JSONObject? {
+        var best: JSONObject? = null
+        var bestArea = -1L
+        for (index in 0 until versions.length()) {
+            val version = versions.optJSONObject(index) ?: continue
+            if (version.optString("url").isEmpty()) continue
+            val area = version.optLong("width") * version.optLong("height")
+            if (area > bestArea) {
+                best = version
+                bestArea = area
+            }
+        }
+        return best
+    }
+
     fun parse(
         html: String,
         requireVideo: Boolean = false,
@@ -139,6 +238,12 @@ object InstagramParser {
     }
 
     private const val MAX_MEDIA_URL_LENGTH = 8192
+    private const val POLARIS_KEY = "xig_polaris_media"
+    private const val SJS_MARKER = "data-sjs"
+    private const val MAX_SCRIPT_CHARS = 4 * 1024 * 1024
+    private const val MAX_JSON_DEPTH = 64
+    private const val MAX_CAROUSEL_ITEMS = 20
+    private const val VIDEO_MEDIA_TYPE = 2
 
     private fun unescapeLayer(text: String): String =
         buildString {

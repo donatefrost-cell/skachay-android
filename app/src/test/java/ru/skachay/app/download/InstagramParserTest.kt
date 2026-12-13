@@ -1,5 +1,7 @@
 package ru.skachay.app.download
 
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -66,5 +68,82 @@ class InstagramParserTest {
     fun doesNotMistakeAReelCoverForTheVideo() {
         val html = "<meta property=\"og:image\" content=\"https://cdn.example/cover.png\">"
         assertTrue(InstagramParser.parse(html, requireVideo = true).isEmpty())
+    }
+
+    @Test
+    fun readsTheVideoOfALoggedOutPostPage() {
+        val html = polarisPage(video("https://cdn.example/reel.mp4", "https://cdn.example/reel-small.mp4"))
+        val media = InstagramParser.parsePolaris(html, requireVideo = true)
+        assertEquals(listOf(ResolvedMedia("https://cdn.example/reel.mp4", ResolvedMedia.Kind.VIDEO)), media)
+    }
+
+    @Test
+    fun readsEveryCarouselItemAndTheLargestPicture() {
+        val carousel =
+            JSONObject()
+                .put("media_type", 8)
+                .put(
+                    "carousel_media",
+                    JSONArray()
+                        .put(image("https://cdn.example/small.jpg" to 320, "https://cdn.example/big.jpg" to 1080))
+                        .put(video("https://cdn.example/clip.mp4")),
+                )
+        val media = InstagramParser.parsePolaris(polarisPage(carousel))
+        assertEquals(
+            listOf(
+                ResolvedMedia("https://cdn.example/big.jpg", ResolvedMedia.Kind.IMAGE),
+                ResolvedMedia("https://cdn.example/clip.mp4", ResolvedMedia.Kind.VIDEO),
+            ),
+            media,
+        )
+    }
+
+    @Test
+    fun aVideoWithoutVersionsIsNotSavedAsItsCover() {
+        val cover = image("https://cdn.example/cover.jpg" to 720).put("media_type", 2)
+        assertTrue(InstagramParser.parsePolaris(polarisPage(cover)).isEmpty())
+        val photo = image("https://cdn.example/photo.jpg" to 720)
+        assertTrue(InstagramParser.parsePolaris(polarisPage(photo), requireVideo = true).isEmpty())
+    }
+
+    @Test
+    fun rejectsUnsafePolarisAddressesAndPagesWithoutThePost() {
+        assertTrue(InstagramParser.parsePolaris(polarisPage(video("http://127.0.0.1/clip.mp4"))).isEmpty())
+        assertTrue(InstagramParser.parsePolaris("<script data-sjs>{\"require\":[]}</script>").isEmpty())
+        assertTrue(InstagramParser.parsePolaris("<html>no scripts</html>").isEmpty())
+    }
+
+    private fun video(vararg urls: String): JSONObject =
+        JSONObject()
+            .put("media_type", 2)
+            .put("video_versions", JSONArray(urls.map { JSONObject().put("type", 101).put("url", it) }))
+            .put("image_versions2", JSONObject().put("candidates", JSONArray().put(JSONObject().put("url", "https://cdn.example/c.jpg"))))
+
+    private fun image(vararg candidates: Pair<String, Int>): JSONObject =
+        JSONObject()
+            .put("media_type", 1)
+            .put(
+                "image_versions2",
+                JSONObject().put(
+                    "candidates",
+                    JSONArray(candidates.map { (url, width) -> JSONObject().put("url", url).put("width", width).put("height", width) }),
+                ),
+            )
+
+    // The shape of Instagram's logged-out page: the post sits deep inside a Relay cache entry of a data-sjs script.
+    private fun polarisPage(product: JSONObject): String {
+        val media = JSONObject().put("code", "X").put("if_not_gated_logged_out", product)
+        val result = JSONObject().put("data", JSONObject().put("xig_polaris_media", media))
+        val entry = JSONArray().put("key").put(JSONObject().put("__bbox", JSONObject().put("result", result)))
+        val cache =
+            JSONArray()
+                .put("RelayPrefetchedStreamCache")
+                .put("next")
+                .put(JSONArray())
+                .put(entry)
+        val handle = JSONObject().put("__bbox", JSONObject().put("require", JSONArray().put(cache)))
+        val root = JSONObject().put("require", JSONArray().put(JSONArray().put("ScheduledServerJS").put(JSONArray().put(handle))))
+        return "<html><script type=\"application/json\" data-sjs>{\"other\":1}</script>" +
+            "<script type=\"application/json\" data-content-len=\"1\" data-sjs>$root</script></html>"
     }
 }

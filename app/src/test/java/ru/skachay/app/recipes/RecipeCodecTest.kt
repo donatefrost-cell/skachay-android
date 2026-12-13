@@ -22,6 +22,22 @@ class RecipeCodecTest {
     }
 
     @Test
+    fun readsRecipesOfOlderReleasesAndCanTurnOffThePostPageReader() {
+        val old = JSONObject(defaults())
+        old.getJSONObject("instagram").remove("polaris_enabled")
+        old.getJSONObject("instagram").remove("desktop_agent")
+        val parsed = requireNotNull(RecipeCodec.parse(old.toString()))
+        assertEquals(InstagramRecipe().desktopAgent, parsed.instagram.desktopAgent)
+        assertEquals(true, parsed.instagram.polarisEnabled)
+        val off = JSONObject(defaults())
+        off.getJSONObject("instagram").put("polaris_enabled", false)
+        assertFalse(requireNotNull(RecipeCodec.parse(off.toString())).instagram.polarisEnabled)
+        val unsafe = JSONObject(defaults())
+        unsafe.getJSONObject("instagram").put("desktop_agent", "agent\r\nInjected: value")
+        assertNull(RecipeCodec.parse(unsafe.toString()))
+    }
+
+    @Test
     fun rejectsUnexpectedSchemaAndUntrustedEndpoints() {
         assertNull(RecipeCodec.parse(JSONObject(defaults()).put("schema", 2).toString()))
         val json = JSONObject(defaults())

@@ -23,6 +23,14 @@ class InstagramResolver(
             InstagramLink.shortcode(secureUrl) ?: follow(secureUrl, recipe.mobileAgent)?.let(InstagramLink::shortcode) ?: return emptyList()
         val embed = recipe.embedTemplate.replace("{shortcode}", code)
         val page = recipe.pageTemplate.replace("{shortcode}", code)
+        if (recipe.polarisEnabled) {
+            val html = get(page, recipe.desktopAgent, BROWSER_HEADERS)
+            val media = html?.let { InstagramParser.parsePolaris(it, requireVideo = InstagramLink.isVideoPost(url)) }.orEmpty()
+            if (media.isNotEmpty()) {
+                val headers = mapOf("User-Agent" to recipe.desktopAgent, "Referer" to "https://www.instagram.com/")
+                return media.map { it.copy(headers = headers) }
+            }
+        }
         val attempts =
             buildList {
                 if (recipe.embedEnabled) {
@@ -68,6 +76,7 @@ class InstagramResolver(
     private fun get(
         url: String,
         agent: String,
+        headers: Map<String, String> = emptyMap(),
     ): String? {
         return try {
             val request =
@@ -75,6 +84,7 @@ class InstagramResolver(
                     .Builder()
                     .url(url.toHttps())
                     .header("User-Agent", agent)
+                    .apply { headers.forEach { (name, value) -> header(name, value) } }
                     .build()
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return null
@@ -87,6 +97,14 @@ class InstagramResolver(
 
     companion object {
         private const val MAX_HTML_BYTES = 5 * 1024 * 1024
+
+        // Without these Instagram serves the page shell only, with no post data in it.
+        private val BROWSER_HEADERS =
+            mapOf(
+                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language" to "en-US,en;q=0.9",
+                "Sec-Fetch-Mode" to "navigate",
+            )
     }
 }
 

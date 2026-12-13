@@ -1,14 +1,19 @@
 package ru.skachay.app.recipes
 
 private const val MOBILE = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36"
+private const val DESKTOP =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 
 data class Recipes(
-    val revision: Int = 1,
+    val revision: Int = 2,
     val instagram: InstagramRecipe = InstagramRecipe(),
     val tiktok: TikTokRecipe = TikTokRecipe(),
 )
 
 data class InstagramRecipe(
+    // The post page asked for like a desktop browser carries the media as `xig_polaris_media`; tried first.
+    val polarisEnabled: Boolean = true,
+    val desktopAgent: String = DESKTOP,
     val embedEnabled: Boolean = true,
     val pageEnabled: Boolean = true,
     val ytDlpEnabled: Boolean = true,

@@ -42,6 +42,20 @@ class DiagnosticPrivacyTest {
     }
 
     @Test
+    fun platformRefusalsSayWhatToDoInstead() {
+        val bot = "ERROR: [youtube] x: Sign in to confirm you\u2019re not a bot. This helps protect our community."
+        assertTrue(diagnosticError(DownloadProvider.YOUTUBE, IOException(bot)).contains("VPN"))
+        val gated = "ERROR: [Instagram] x: Instagram sent an empty media response. Check if this post is accessible"
+        assertTrue(diagnosticError(DownloadProvider.INSTAGRAM, IOException(gated)).contains("без входа в аккаунт"))
+        val private = "ERROR: This content is only available for registered users who follow this account"
+        assertTrue(diagnosticError(DownloadProvider.INSTAGRAM, IOException(private)).contains("закрытый аккаунт"))
+        val region = "ERROR: [TikTok] 1: Your IP address is blocked from accessing this post"
+        assertTrue(diagnosticError(DownloadProvider.TIKTOK, IOException(region)).contains("в вашей стране"))
+        val stale = "ERROR: Unsupported URL: https://www.tiktok.com/?_r=1"
+        assertTrue(diagnosticError(DownloadProvider.TIKTOK, IOException(stale)).contains("устарела"))
+    }
+
+    @Test
     fun localEngineFailuresDoNotBlameTheServiceOrTheLink() {
         val engineFailure =
             IOException(

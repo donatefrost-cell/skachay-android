@@ -56,6 +56,26 @@ class YouTubeFormatSelectorTest {
     }
 
     @Test
+    fun automaticSelectionSkipsBetterStreamsThatHaveNoDirectUrl() {
+        val preview =
+            VideoPreview(
+                "Видео",
+                null,
+                60,
+                null,
+                listOf(
+                    format("hls-720", "mp4", "avc1", null, 720, null, null).copy(videoBitrate = 1_400),
+                    format("dash-720", "mp4", "avc1", null, 720, null, "https://cdn.example/video").copy(videoBitrate = 1_000),
+                    format("audio", "m4a", null, "mp4a", null, 128, "https://cdn.example/audio"),
+                ),
+            )
+        val selected = requireNotNull(YouTubeFormatSelector.automatic(preview, Quality.AUTO))
+        assertEquals("dash-720", selected.video?.id)
+        assertEquals("audio", selected.audio?.id)
+        assertEquals("dash-720", YouTubeFormatSelector.preferredVideo(preview, Quality.AUTO, requireDirectUrl = true)?.id)
+    }
+
+    @Test
     fun automaticSelectionHonorsVideoBitrateLimitWithoutReencoding() {
         val preview =
             VideoPreview(

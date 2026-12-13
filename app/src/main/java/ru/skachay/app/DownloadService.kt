@@ -890,9 +890,15 @@ class DownloadService : Service() {
                                         },
                                     )
                                 } else {
+                                    // yt-dlp's own height filter would take a vertical Short for twice its quality,
+                                    // so the stream chosen from the preview (short side) is named explicitly.
+                                    val engineFormat =
+                                        selected ?: YouTubeFormatSelector
+                                            .preferredVideo(cached.preview, settings.quality, settings.videoBitrateLimit)
+                                            ?.takeIf { settings.quality != Quality.MAX }
                                     Log.i(
                                         "SkachayDownload",
-                                        "YouTube пойдёт через yt-dlp со свежим извлечением, формат=${selected?.id ?: "авто"}",
+                                        "YouTube пойдёт через yt-dlp со свежим извлечением, формат=${engineFormat?.id ?: "авто"}",
                                     )
                                     transferStats.start()
                                     YtDlpRuntime.download(
@@ -903,7 +909,7 @@ class DownloadService : Service() {
                                         report,
                                         onStage,
                                         null,
-                                        selected,
+                                        engineFormat,
                                         videoOnly,
                                         settings.retries,
                                         audioExport,
