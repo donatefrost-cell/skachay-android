@@ -23,7 +23,7 @@ configurations.configureEach {
     resolutionStrategy.force(
         "ch.qos.logback:logback-classic:1.6.6",
         "ch.qos.logback:logback-core:1.6.6",
-        "com.google.guava:guava:33.7.2-jre",
+        "com.google.guava:guava:33.8.0-jre",
         "org.apache.commons:commons-lang3:3.21.0",
         "org.apache.httpcomponents:httpclient:4.5.14",
         "org.bouncycastle:bcpkix-jdk18on:1.86",
